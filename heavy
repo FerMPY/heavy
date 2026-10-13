@@ -1,0 +1,256 @@
+#!/usr/bin/env bash
+# Serialize builds, wait for available memory, and cap their systemd scope.
+# Children never inherit the lock. Command text is private unless explicitly enabled.
+set -euo pipefail
+[ $# -gt 0 ] || { echo 'usage: heavy <command...>' >&2; exit 64; }
+case "$1" in
+  --version) echo 'heavy 0.1.0'; exit 0 ;;
+  --help|-h) help=1 ;;
+  --) shift; [ $# -gt 0 ] || { echo 'usage: heavy <command...>' >&2; exit 64; }; help=0 ;;
+  *) help=0 ;;
+esac
+meminfo=${HEAVY_MEMINFO:-/proc/meminfo}
+total_mb=$(awk '/^MemTotal:/ {print int($2/1024); exit}' "$meminfo" 2>/dev/null) || {
+  echo "heavy: cannot read MemTotal from $meminfo (HEAVY_MEMINFO)" >&2; exit 64;
+}
+[[ "$total_mb" =~ ^[123456789][0123456789]{0,9}$ ]] || {
+  echo "heavy: invalid MemTotal in $meminfo (HEAVY_MEMINFO)" >&2; exit 64;
+}
+default_mem=$((total_mb / 2)); [ "$default_mem" -le 10240 ] || default_mem=10240
+if [ "$default_mem" = 10240 ]; then default_mem=10G; else default_mem=${default_mem}M; fi
+default_min=$((total_mb / 4)); [ "$default_min" -le 6144 ] || default_min=6144
+default_reserve=$((total_mb / 16)); [ "$default_reserve" -le 1536 ] || default_reserve=1536
+# XDG base directories must be absolute; relative values fall back to HOME.
+config_base=${XDG_CONFIG_HOME:-}
+[[ "$config_base" == /* ]] || config_base=${HOME:-}/.config
+state_base=${XDG_STATE_HOME:-}
+[[ "$state_base" == /* ]] || state_base=${HOME:-}/.local/state
+if [ "$help" = 1 ]; then
+  config_default=$config_base/heavy/config
+  state_default=$state_base/heavy
+  if [ -z "${HOME:-}" ]; then
+    [[ "${XDG_CONFIG_HOME:-}" == /* ]] || config_default='(needs HOME or an absolute XDG_CONFIG_HOME)'
+    [[ "${XDG_STATE_HOME:-}" == /* ]] || state_default='(needs HOME or an absolute XDG_STATE_HOME)'
+  fi
+  cat <<HELP
+usage: heavy <command...>
+       heavy -- <command...>
+       heavy --help | -h | --version
+
+Settings: non-empty environment, then config key, then default.
+Config: key = value; only ~/ expands in paths. Bare mem_max numbers are bytes.
+Environment           Config key       Default on this machine
+HEAVY_CONFIG          —                $config_default
+HEAVY_STATE_DIR       state_dir        $state_default
+HEAVY_LOCK            lock             <state dir>/heavy.lock
+HEAVY_RUNLOG          runlog           <state dir>/heavy-runs.jsonl
+HEAVY_MEM_MAX         mem_max          $default_mem
+HEAVY_MIN_AVAIL_MB    min_avail_mb     $default_min
+HEAVY_RESERVE_MB      reserve_mb       $default_reserve
+HEAVY_WAIT_MAX_S      wait_max_s       1800
+HEAVY_LOG_COMMANDS    log_commands     false
+HEAVY_SKIP_SYSTEMD    —                0
+HEAVY_MEMINFO         —                /proc/meminfo (test hook)
+
+Exit: command status; 75 for lock/memory timeout or no RAM after reserve;
+64 for usage or invalid settings. Without a user bus, runs uncapped under the lock.
+HELP
+  exit 0
+fi
+if [ -z "${HEAVY_CONFIG:-}" ] && [[ "${XDG_CONFIG_HOME:-}" != /* ]] && [ -z "${HOME:-}" ]; then
+  echo 'heavy: HEAVY_CONFIG default requires a non-empty HOME or absolute XDG_CONFIG_HOME' >&2
+  exit 64
+fi
+config_file=${HEAVY_CONFIG:-$config_base/heavy/config}
+config_origin='default config'
+[ -z "${HEAVY_CONFIG:-}" ] || config_origin=HEAVY_CONFIG
+config_parent=$(dirname -- "$config_file")
+declare -A values=() origins=()
+trim() {
+  trimmed=$1
+  trimmed="${trimmed#"${trimmed%%[![:space:]]*}"}"
+  trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+}
+config_warn() { printf 'heavy: %s:%s: %s\n' "$config_file" "$line_no" "$1" >&2; }
+if [ "$config_file" -ef /dev/null ]; then
+  :
+elif [ -f "$config_file" ] && [ -r "$config_file" ]; then
+  line_no=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line_no=$((line_no + 1))
+    [ "$line_no" != 1 ] || line=${line#$'\xef\xbb\xbf'}
+    line=${line%$'\r'}
+    trim "$line"; line=$trimmed
+    [[ -n "$line" && "$line" != \#* ]] || continue
+    if [[ "$line" != *=* ]]; then config_warn 'expected key = value'; continue; fi
+    trim "${line%%=*}"; key=$trimmed
+    case "$key" in
+      state_dir|lock|runlog|mem_max|min_avail_mb|reserve_mb|wait_max_s|log_commands) ;;
+      *) config_warn "unknown key: $key"; continue ;;
+    esac
+    trim "${line#*=}"; value=$trimmed
+    if [[ "$value" == \"* ]]; then
+      value=${value#\"}
+      if [[ "$value" != *\"* ]]; then config_warn 'missing closing quote'; continue; fi
+      tail=${value#*\"}; value=${value%%\"*}
+      trim "$tail"
+      if [[ -n "$trimmed" && "$trimmed" != \#* ]]; then
+        config_warn 'unexpected text after closing quote'; continue
+      fi
+    else
+      value=${value%%[[:blank:]]\#*}; trim "$value"; value=$trimmed
+    fi
+    values[$key]=$value
+    origins[$key]=$config_file:$line_no
+  done < "$config_file"
+elif [ -n "${HEAVY_CONFIG:-}" ] || [ -e "$config_file" ] || [ -L "$config_file" ] || { [ -d "$config_parent" ] && [ ! -x "$config_parent" ]; }; then
+  echo "heavy: warning: config $config_file ($config_origin) is not a readable regular file; ignoring it" >&2
+fi
+# Resolve all winners before validating; a losing invalid value cannot block a run.
+setting() {
+  local key=$1 env=$2 fallback=$3
+  if [ -n "${!env:-}" ]; then
+    values[$key]=${!env}; origins[$key]=$env
+  elif [ -z "${origins[$key]:-}" ]; then
+    values[$key]=$fallback; origins[$key]=default
+  fi
+}
+invalid() {
+  local key=$1; shift
+  printf 'heavy: invalid %s from %s: %s\n' "$key" "${origins[$key]}" "$*" >&2
+  exit 64
+}
+path_setting() {
+  local key=$1
+  if [[ "${values[$key]}" == '~/'* ]]; then
+    [ -n "${HOME:-}" ] || invalid "$key" 'leading ~/ requires a non-empty HOME'
+    values[$key]=${HOME:-}/${values[$key]:2}
+  fi
+  [[ "${values[$key]}" == /* ]] || invalid "$key" 'must be absolute; only ~/ expands'
+}
+setting state_dir HEAVY_STATE_DIR "$state_base/heavy"
+if [ "${origins[state_dir]}" = default ] && [[ "${XDG_STATE_HOME:-}" != /* ]] && [ -z "${HOME:-}" ]; then
+  invalid state_dir 'HEAVY_STATE_DIR default requires a non-empty HOME or absolute XDG_STATE_HOME'
+fi
+path_setting state_dir
+state=${values[state_dir]}
+setting lock HEAVY_LOCK "$state/heavy.lock"
+setting runlog HEAVY_RUNLOG "$state/heavy-runs.jsonl"
+setting mem_max HEAVY_MEM_MAX "$default_mem"
+setting min_avail_mb HEAVY_MIN_AVAIL_MB "$default_min"
+setting reserve_mb HEAVY_RESERVE_MB "$default_reserve"
+setting wait_max_s HEAVY_WAIT_MAX_S 1800
+setting log_commands HEAVY_LOG_COMMANDS false
+path_setting lock; path_setting runlog
+for key in min_avail_mb reserve_mb wait_max_s; do
+  [[ "${values[$key]}" =~ ^(0|[123456789][0123456789]{0,9})$ ]] || invalid "$key" 'expected 0 or up to ten decimal digits without leading zeros'
+done
+[[ "${values[mem_max]}" =~ ^[123456789][0123456789]*[KMGTP]?$ ]] || invalid mem_max 'expected a positive integer with an optional K, M, G, T or P suffix (bare numbers are bytes)'
+command -v numfmt >/dev/null || { echo 'heavy: numfmt (coreutils) is required' >&2; exit 64; }
+max_bytes=$(numfmt --from=iec -- "${values[mem_max]}" 2>/dev/null) || invalid mem_max 'cannot convert cap; bare numbers are bytes'
+[ "${#max_bytes}" -le 18 ] || invalid mem_max 'cap is too large'
+[ "$max_bytes" -ge 1048576 ] || invalid mem_max 'cap must be at least 1 MB; a bare number is bytes'
+case "${values[log_commands]}" in
+  true|1) log_commands=true ;;
+  false|0) log_commands=false ;;
+  *) invalid log_commands 'expected true, false, 1 or 0' ;;
+esac
+LOCK=${values[lock]}; RUNLOG=${values[runlog]}; MEM_MAX=${values[mem_max]}
+MIN_AVAIL_MB=${values[min_avail_mb]}; RESERVE_MB=${values[reserve_mb]}; WAIT_MAX_S=${values[wait_max_s]}
+[ "$MIN_AVAIL_MB" -lt "$total_mb" ] || invalid min_avail_mb "must be below MemTotal ($total_mb MB) and can never be met"
+HOLDER=$LOCK.holder
+prog=$(basename -- "$1")
+export NODE_OPTIONS="${NODE_OPTIONS---max-old-space-size=8192}"
+mkdir -p "$state" "$(dirname "$LOCK")" || { echo 'heavy: cannot create state or lock directory' >&2; exit 64; }
+# Log failures must never replace a completed command's status.
+mkdir -p "$(dirname "$RUNLOG")" 2>/dev/null || true
+avail_mb() {
+  local available
+  available=$(awk '/^MemAvailable:/ {print int($2/1024); exit}' "$meminfo" 2>/dev/null) || return 1
+  [[ "$available" =~ ^(0|[123456789][0123456789]{0,9})$ ]] || return 1
+  printf '%s\n' "$available"
+}
+avail_mb >/dev/null || { echo "heavy: invalid MemAvailable in $meminfo (HEAVY_MEMINFO)" >&2; exit 64; }
+sampler= peak_file= owns_holder=0
+cleanup() {
+  [ -z "$sampler" ] || kill "$sampler" 2>/dev/null || true
+  [ -z "$peak_file" ] || rm -f "$peak_file" "$peak_file.tmp"
+  [ "$owns_holder" = 0 ] || rm -f "$HOLDER" 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+exec 9>"$LOCK" || { echo "heavy: cannot open lock $LOCK (${origins[lock]})" >&2; exit 64; }
+if ! flock -n 9; then
+  echo "heavy: waiting for the lock, held by: $(cat "$HOLDER" 2>/dev/null || echo unknown)" >&2
+  flock -w "$WAIT_MAX_S" 9 || { echo "heavy: lock still held after ${WAIT_MAX_S}s" >&2; exit 75; }
+fi
+# Once flock is held, any prior holder record is stale and ours to clean up.
+owns_holder=1
+rm -f "$HOLDER" 2>/dev/null || true
+holder_prog=$prog
+[ "$log_commands" != true ] || holder_prog=$*
+printf 'pid %s since %s in %s: %s\n' "$$" "$(date -u +%FT%TZ)" "$PWD" "$holder_prog" > "$HOLDER" || {
+  echo "heavy: warning: cannot write holder $HOLDER (${origins[lock]}); continuing" >&2;
+}
+waited=0
+while [ "$(avail_mb)" -lt "$MIN_AVAIL_MB" ]; do
+  [ "$waited" -lt "$WAIT_MAX_S" ] || { echo "heavy: memory still below ${MIN_AVAIL_MB} MB after ${WAIT_MAX_S}s" >&2; exit 75; }
+  [ $((waited % 60)) -ne 0 ] || echo "heavy: $(avail_mb) MB available, waiting for ${MIN_AVAIL_MB}" >&2
+  delay=$((WAIT_MAX_S - waited)); [ "$delay" -le 10 ] || delay=10
+  sleep "$delay"; waited=$((waited + delay))
+done
+unit="heavy-$$-$(date +%s)"
+avail_start=$(avail_mb)
+cap_mb=$((max_bytes / 1024 / 1024))
+room_mb=$((avail_start - RESERVE_MB))
+[ "$cap_mb" -le "$room_mb" ] || cap_mb=$room_mb
+[ "$cap_mb" -gt 0 ] || { echo 'heavy: no RAM left after reserve' >&2; exit 75; }
+cap=$cap_mb
+echo "heavy: effective cap ${cap_mb} MB (${avail_start} MB available, ${RESERVE_MB} MB reserved)" >&2
+# Probe before executing the build: a missing user bus must not prevent it from running.
+if [ "${HEAVY_SKIP_SYSTEMD:-0}" = 1 ] || ! systemd-run --user --scope --quiet --unit="$unit-probe" -- true 9>&- 2>/dev/null; then
+  cap=none
+  echo 'heavy: systemd scope unavailable or skipped; running uncapped, still under the lock' >&2
+fi
+if [ "$cap" != none ]; then
+  cg="/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/app.slice/$unit.scope"
+  peak_file=$(mktemp "$state/heavy-peak.XXXXXX") || {
+    echo "heavy: cannot create peak sample in $state (${origins[state_dir]})" >&2; exit 64;
+  }
+  ( while sleep 1; do cat "$cg/memory.peak" > "$peak_file.tmp" 2>/dev/null && mv -f "$peak_file.tmp" "$peak_file"; done ) 9>&- &
+  sampler=$!
+fi
+start=$(date +%s)
+set +e
+if [ "$cap" = none ]; then
+  "$@" 9>&-
+else
+  systemd-run --user --scope --quiet --unit="$unit" -p MemoryMax="${cap_mb}M" -p MemorySwapMax=1G -- "$@" 9>&-
+fi
+rc=$?
+set -e
+peak_json=null
+if [ -n "$sampler" ]; then
+  kill "$sampler" 2>/dev/null || true
+  wait "$sampler" 2>/dev/null || true
+  sampler=
+  peak_bytes=$(cat "$peak_file" 2>/dev/null || true)
+  if [[ "$peak_bytes" =~ ^[0123456789]+$ ]] && [ "${#peak_bytes}" -le 18 ]; then
+    peak_json=$(( 10#$peak_bytes / 1024 / 1024 ))
+  fi
+fi
+if [ "$rc" = 137 ] && [ "$cap" != none ]; then
+  if [ "$peak_json" = null ]; then peak_text='peak unknown'; else peak_text="peak ${peak_json} MB"; fi
+  echo "heavy: killed at the ${cap_mb} MB cap ($peak_text)" >&2
+fi
+cmd_args=()
+[ "$log_commands" != true ] || cmd_args=(--arg cmd "$*")
+if ! jq -nc --arg ts "$(date -u +%FT%TZ)" --arg cwd "$PWD" --arg prog "$prog" --argjson rc "$rc" \
+  --argjson secs "$(( $(date +%s) - start ))" --argjson peak "$peak_json" --argjson avail "$avail_start" \
+  --arg cap "$cap" --argjson cap_mb "$cap_mb" ${cmd_args[@]+"${cmd_args[@]}"} \
+  '{ts:$ts,cwd:$cwd,prog:$prog,rc:$rc,secs:$secs,peak_mb:$peak,avail_mb_at_start:$avail,cap:$cap,effective_cap_mb:$cap_mb} +
+   (if $ARGS.named | has("cmd") then {cmd:$ARGS.named.cmd} else {} end)' >> "$RUNLOG" 2>/dev/null; then
+  echo "heavy: warning: could not write run log to $RUNLOG (jq and a writable log are required)" >&2
+fi
+exit "$rc"
