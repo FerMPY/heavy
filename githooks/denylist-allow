@@ -1,0 +1,11 @@
+# Ticket-shaped tokens that are standard names, not tracker keys: matched as prefixes before the dash.
+SHA
+UTF
+ISO
+RFC
+CVE
+AES
+TLS
+PEP
+HTTP
+IEEE

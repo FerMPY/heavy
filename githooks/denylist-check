@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Block employer and personal data from entering this repository.
+
+    githooks/denylist-check staged          scan staged added lines and paths (pre-commit)
+    githooks/denylist-check message <file>  scan a commit message (commit-msg)
+    githooks/denylist-check tree            scan every tracked file in the working tree
+
+Two sources: githooks/denylist-patterns (regex shapes, tracked in this repo) and the machine
+denylist of literal names and ids, which is never committed: $AW_DENYLIST, else `denylist` next
+to $AW_CONFIG, else ~/.config/aw/denylist. Literals match case-insensitively as substrings.
+Matches print masked, so the hook output does not repeat the literal. Exit 1 blocks.
+"""
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+HOOK_DIR = Path(__file__).resolve().parent
+
+
+def lines_of(path):
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    return [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+
+
+def load():
+    patterns = [re.compile(p) for p in lines_of(HOOK_DIR / "denylist-patterns")]
+    allow = tuple(a.upper() for a in lines_of(HOOK_DIR / "denylist-allow"))
+    # Next to the machine config, which AW_CONFIG can move.
+    config = os.environ.get("AW_CONFIG")
+    default = (Path(config).expanduser().parent if config
+               else Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "aw") / "denylist"
+    denylist = Path(os.environ.get("AW_DENYLIST") or default)
+    literals = [lit.lower() for lit in lines_of(denylist)]
+    return patterns, allow, literals, denylist
+
+
+def mask(s):
+    return s[:2] + "…" if len(s) > 2 else "…"
+
+
+def scan(text, patterns, allow, literals):
+    """Return a list of masked hits in one line of text."""
+    hits = []
+    low = text.lower()
+    for lit in literals:
+        if lit in low:
+            hits.append(f"machine denylist literal {mask(lit)}")
+    for pat in patterns:
+        for m in pat.finditer(text):
+            token = m.group(0)
+            if token.split("-", 1)[0].upper() in allow:
+                continue
+            hits.append(f"pattern /{pat.pattern}/ matched {mask(token)}")
+    return hits
+
+
+def staged():
+    # Paths come from their own listing: rename-only and binary changes have no "+++" line.
+    names = subprocess.run(["git", "diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR"],
+                           check=True, capture_output=True).stdout.split(b"\0")
+    for raw in filter(None, names):
+        name = raw.decode("utf-8", "replace")
+        yield name, 0, name
+        # The text diff below has no lines for a binary file; scan its staged bytes instead.
+        numstat = subprocess.run(["git", "diff", "--cached", "--numstat", "--", name],
+                                 capture_output=True, text=True, errors="replace").stdout
+        if numstat.startswith("-\t-\t"):
+            blob = subprocess.run(["git", "show", f":{name}"], capture_output=True).stdout
+            for encoding in ("latin-1", "utf-16-le", "utf-16-be"):  # UTF-16 hides ASCII text from latin-1
+                yield name, -1, blob.decode(encoding, "ignore")
+    out = subprocess.run(["git", "diff", "--cached", "--no-color", "--no-ext-diff", "-U0", "--diff-filter=ACMR"],
+                         check=True, capture_output=True, text=True, errors="replace").stdout
+    path, lineno = None, 0
+    for line in out.splitlines():
+        if line.startswith("+++ "):
+            path = line[6:] if line.startswith("+++ b/") else line[4:]
+        elif line.startswith("@@"):
+            m = re.search(r"\+(\d+)", line)
+            lineno = int(m.group(1)) if m else 0
+        elif line.startswith("+") and path is not None:
+            yield path, lineno, line[1:]
+            lineno += 1
+
+
+def tree():
+    files = subprocess.run(["git", "ls-files", "-z"], check=True, capture_output=True).stdout.split(b"\0")
+    for raw in filter(None, files):
+        path = raw.decode("utf-8", "replace")
+        yield path, 0, path
+        try:
+            text = Path(path).read_text(encoding="utf-8")
+        except (UnicodeDecodeError, FileNotFoundError, IsADirectoryError):
+            continue
+        for i, line in enumerate(text.splitlines(), 1):
+            yield path, i, line
+
+
+def main(argv):
+    mode = argv[1] if len(argv) > 1 else "staged"
+    patterns, allow, literals, denylist = load()
+    if mode == "message":
+        source = ((argv[2], i, ln) for i, ln in enumerate(Path(argv[2]).read_text(encoding="utf-8").splitlines(), 1)
+                  if not ln.startswith("#"))
+    elif mode == "tree":
+        source = tree()
+    elif mode == "staged":
+        source = staged()
+    else:
+        print(__doc__, file=sys.stderr)
+        return 2
+    found = 0
+    for path, lineno, text in source:
+        for hit in scan(text, patterns, allow, literals):
+            found += 1
+            where = f"{path}:{lineno}" if lineno > 0 else f"{path} (binary content)" if lineno < 0 else f"{path} (path)"
+            print(f"denylist: {where}: {hit}", file=sys.stderr)
+    if not literals:
+        print(f"denylist: warning: no machine denylist at {denylist}; only repo patterns were checked", file=sys.stderr)
+    if found:
+        print(f"denylist: blocked ({found} hit(s)). Remove employer or personal data; patterns live in githooks/, "
+              "literals in the machine denylist.", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

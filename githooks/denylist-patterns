@@ -1,0 +1,7 @@
+# Shapes this public repo must never contain. One regex per line (Python re syntax).
+# Literal names and ids live outside the repo, in each machine's denylist (see denylist-check).
+# ticket key: an uppercase project key, a dash and a number; standard names are in denylist-allow
+\b[A-Z][A-Z0-9]{1,9}-[0-9]{2,6}\b
+# someone's home directory
+/home/[A-Za-z0-9._-]+/
+/Users/[A-Za-z0-9._-]+/
