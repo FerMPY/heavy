@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Serialize builds, wait for available memory, and cap their systemd scope.
+# Run builds under a memory budget.
 # Children never inherit the lock. Command text is private unless explicitly enabled.
 set -euo pipefail
+exec 7>&- 8>&- 9>&-
 [ $# -gt 0 ] || { echo 'usage: heavy <command...>' >&2; exit 64; }
 case "$1" in
-  --version) echo 'heavy 0.1.0'; exit 0 ;;
+  --version) echo 'heavy 0.2.0'; exit 0 ;;
   --help|-h) help=1 ;;
   --) shift; [ $# -gt 0 ] || { echo 'usage: heavy <command...>' >&2; exit 64; }; help=0 ;;
   *) help=0 ;;
@@ -20,6 +21,9 @@ default_mem=$((total_mb / 2)); [ "$default_mem" -le 10240 ] || default_mem=10240
 if [ "$default_mem" = 10240 ]; then default_mem=10G; else default_mem=${default_mem}M; fi
 default_min=$((total_mb / 4)); [ "$default_min" -le 6144 ] || default_min=6144
 default_reserve=$((total_mb / 16)); [ "$default_reserve" -le 1536 ] || default_reserve=1536
+cpu_count=$(nproc 2>/dev/null) || cpu_count=1
+[[ "$cpu_count" =~ ^[123456789][0123456789]{0,9}$ ]] || cpu_count=1
+default_runs=$((cpu_count / 4)); [ "$default_runs" -ge 1 ] || default_runs=1
 # XDG base directories must be absolute; relative values fall back to HOME.
 config_base=${XDG_CONFIG_HOME:-}
 [[ "$config_base" == /* ]] || config_base=${HOME:-}/.config
@@ -49,11 +53,13 @@ HEAVY_MIN_AVAIL_MB    min_avail_mb     $default_min
 HEAVY_RESERVE_MB      reserve_mb       $default_reserve
 HEAVY_WAIT_MAX_S      wait_max_s       1800
 HEAVY_LOG_COMMANDS    log_commands     false
+HEAVY_MAX_RUNS        max_runs         $default_runs
+HEAVY_CGROUP_ROOT     —                /sys/fs/cgroup (test hook)
 HEAVY_SKIP_SYSTEMD    —                0
 HEAVY_MEMINFO         —                /proc/meminfo (test hook)
 
-Exit: command status; 75 for lock/memory timeout or no RAM after reserve;
-64 for usage or invalid settings. Without a user bus, runs uncapped under the lock.
+Exit: command status; 75 when a wait times out or no RAM is left after the reserve;
+64 for usage or invalid settings. Without a user bus, runs uncapped and alone.
 HELP
   exit 0
 fi
@@ -85,7 +91,7 @@ elif [ -f "$config_file" ] && [ -r "$config_file" ]; then
     if [[ "$line" != *=* ]]; then config_warn 'expected key = value'; continue; fi
     trim "${line%%=*}"; key=$trimmed
     case "$key" in
-      state_dir|lock|runlog|mem_max|min_avail_mb|reserve_mb|wait_max_s|log_commands) ;;
+      state_dir|lock|runlog|mem_max|min_avail_mb|reserve_mb|wait_max_s|log_commands|max_runs) ;;
       *) config_warn "unknown key: $key"; continue ;;
     esac
     trim "${line#*=}"; value=$trimmed
@@ -141,8 +147,9 @@ setting min_avail_mb HEAVY_MIN_AVAIL_MB "$default_min"
 setting reserve_mb HEAVY_RESERVE_MB "$default_reserve"
 setting wait_max_s HEAVY_WAIT_MAX_S 1800
 setting log_commands HEAVY_LOG_COMMANDS false
+setting max_runs HEAVY_MAX_RUNS "$default_runs"
 path_setting lock; path_setting runlog
-for key in min_avail_mb reserve_mb wait_max_s; do
+for key in min_avail_mb reserve_mb wait_max_s max_runs; do
   [[ "${values[$key]}" =~ ^(0|[123456789][0123456789]{0,9})$ ]] || invalid "$key" 'expected 0 or up to ten decimal digits without leading zeros'
 done
 [[ "${values[mem_max]}" =~ ^[123456789][0123456789]*[KMGTP]?$ ]] || invalid mem_max 'expected a positive integer with an optional K, M, G, T or P suffix (bare numbers are bytes)'
@@ -171,86 +178,343 @@ avail_mb() {
   printf '%s\n' "$available"
 }
 avail_mb >/dev/null || { echo "heavy: invalid MemAvailable in $meminfo (HEAVY_MEMINFO)" >&2; exit 64; }
-sampler= peak_file= owns_holder=0
+# All helpers and commands drop coordination descriptors, including sampler children.
+ext() { "$@" 7>&- 8>&- 9>&-; }
+MAX_RUNS=${values[max_runs]}
+CGROOT=${HEAVY_CGROUP_ROOT:-/sys/fs/cgroup}
+if ! resolved_lock=$(ext realpath -m -- "$LOCK" 2>/dev/null && printf '.'); then
+  echo "heavy: cannot resolve lock $LOCK (${origins[lock]})" >&2; exit 64
+fi
+# Command substitution keeps path newlines because the sentinel follows them.
+LOCK=${resolved_lock%$'\n.'}
+HOLDER=$LOCK.holder
+LEDGER=$LOCK.runs
+uid=$(ext id -u)
+user_cg=$CGROOT/user.slice/user-$uid.slice/user@$uid.service
+app_cg=$user_cg/app.slice
+unit="heavy-$$-$(ext date +%s)"
+entry= sampler= peak_file= running=0 command_started=0 mutex_open=0 holder_warned=0
+waited=0 ledger_busy=0
+declare -A orphaned=()
+# Parsed fields are kept separate from this arrival's admission result.
+parse_entry() {
+  local magic version extra
+  IFS=' ' read -r magic version e_ticket e_pid e_state e_mode e_cap e_limit e_unit extra 2>/dev/null < "$1" || return 1
+  [[ "$magic" = heavy-run && "$version" = 1 && -z "$extra" ]] || return 1
+  [[ "$e_ticket" =~ ^[123456789][0123456789]{0,17}$ && "$e_pid" =~ ^[123456789][0123456789]*$ ]] || return 1
+  [[ "$e_state" = waiting || "$e_state" = running ]] || return 1
+  [[ "$e_mode" = budget || "$e_mode" = exclusive ]] || return 1
+  [[ "$e_cap" =~ ^(0|[123456789][0123456789]{0,17})$ && "$e_limit" =~ ^(0|[123456789][0123456789]{0,9})$ ]] || return 1
+  [[ "$e_unit" = none || "$e_unit" =~ ^heavy-[123456789][0123456789]*-[0123456789]+$ ]] || return 1
+  [[ "$e_state" != waiting || "$e_cap" = 0 ]] || return 1
+}
+write_entry() {
+  printf 'heavy-run 1 %s %s %s %s %s %s %s\n%s\n' "$ticket" "$$" "$1" "$mode" "$2" "$MAX_RUNS" "$entry_unit" "$holder_line" > "$entry"
+}
+scope_live() {
+  # The directory can outlast its last process; this flag includes sub-cgroups.
+  local events=$app_cg/$1.scope/cgroup.events line
+  [ -r "$events" ] || return 1
+  {
+    while IFS= read -r line || [ -n "$line" ]; do
+      [ "$line" != 'populated 1' ] || return 0
+    done < "$events"
+  } 2>/dev/null
+  return 1
+}
+sweep() {
+  local path fd live
+  orphaned=()
+  shopt -s nullglob
+  for path in "$LEDGER"/*.run; do
+    [ "$path" != "$entry" ] || continue
+    { exec {fd}<"$path"; } 2>/dev/null || continue
+    live=1
+    flock -n "$fd" && live=0
+    exec {fd}>&-
+    if [ "$live" = 0 ]; then
+      if parse_entry "$path" && [ "$e_state" = running ] && [ "$e_unit" != none ] && scope_live "$e_unit"; then
+        # Derive orphan status without changing the admitted entry's bytes.
+        orphaned[$path]=$e_unit
+      else ext rm -f -- "$path"; fi
+    fi
+  done
+}
+rewrite_holder() {
+  local path line ignored failed=0 i previous ordered_count=0
+  local -a ordered=() tickets=()
+  # Only callers holding both the run lock and mutex call this function.
+  ext rm -f -- "$HOLDER" 2>/dev/null || failed=1
+  if [ "$failed" = 0 ]; then
+    # Sort with Bash arrays so whitespace and newlines in lock paths stay literal.
+    for path in "$LEDGER"/*.run; do
+      if parse_entry "$path" && [ "$e_state" = running ]; then
+        i=$ordered_count
+        while [ "$i" -gt 0 ]; do
+          previous=$((i - 1))
+          [ "${tickets[$previous]}" -gt "$e_ticket" ] || break
+          ordered[$i]=${ordered[$previous]}; tickets[$i]=${tickets[$previous]}
+          i=$previous
+        done
+        ordered[$i]=$path; tickets[$i]=$e_ticket
+        ordered_count=$((ordered_count + 1))
+      fi
+    done
+    for path in ${ordered[@]+"${ordered[@]}"}; do
+      { IFS= read -r ignored; while IFS= read -r line; do printf '%s\n' "$line"; done; } < "$path" >> "$HOLDER" || failed=1
+    done
+  fi
+  if [ "$failed" = 1 ] && [ "$holder_warned" = 0 ]; then
+    echo "heavy: warning: cannot write holder $HOLDER (${origins[lock]}); continuing" >&2
+    holder_warned=1
+  fi
+  return 0
+}
+finish_entry() {
+  [ -n "$entry" ] || return 0
+  # Bash runs deferred traps after the foreground command returns. Cleanup by
+  # the owner therefore always removes its entry; SIGKILL leaves a real orphan.
+  if [ "$command_started" = 1 ] && [ "$entry_unit" != none ] && scope_live "$entry_unit"; then
+    echo "heavy: processes from this run are still running in $entry_unit.scope; they keep its $cap_mb MB cap but no longer reserve memory" >&2
+  fi
+  local -a mutex_wait=(-w 10)
+  [ "$ledger_busy" = 0 ] || mutex_wait=(-n)
+  if flock "${mutex_wait[@]}" 8; then
+    ext rm -f -- "$entry" || true
+    entry=
+    [ "$running" = 0 ] || rewrite_holder
+    # Publish the deletion and release of the run lock together under the mutex.
+    exec 9>&-
+    flock -u 8
+  else
+    # Only an owner may unlink its own unique entry outside the mutex, and only
+    # when the mutex cannot be taken at finish. Unlink is atomic for readers.
+    ext rm -f -- "$entry" || true
+    entry=
+  fi
+  exec 7>&- 9>&- 8>&-
+  mutex_open=0
+}
 cleanup() {
-  [ -z "$sampler" ] || kill "$sampler" 2>/dev/null || true
-  [ -z "$peak_file" ] || rm -f "$peak_file" "$peak_file.tmp"
-  [ "$owns_holder" = 0 ] || rm -f "$HOLDER" 2>/dev/null || true
+  set +e
+  [ "$mutex_open" = 0 ] || finish_entry
+  [ -z "$sampler" ] || kill "$sampler" 2>/dev/null
+  [ -z "$peak_file" ] || ext rm -f -- "$peak_file" "$peak_file.tmp"
+  return 0
 }
 trap cleanup EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
-exec 9>"$LOCK" || { echo "heavy: cannot open lock $LOCK (${origins[lock]})" >&2; exit 64; }
-if ! flock -n 9; then
-  echo "heavy: waiting for the lock, held by: $(cat "$HOLDER" 2>/dev/null || echo unknown)" >&2
-  flock -w "$WAIT_MAX_S" 9 || { echo "heavy: lock still held after ${WAIT_MAX_S}s" >&2; exit 75; }
-fi
-# Once flock is held, any prior holder record is stale and ours to clean up.
-owns_holder=1
-rm -f "$HOLDER" 2>/dev/null || true
-holder_prog=$prog
-[ "$log_commands" != true ] || holder_prog=$*
-printf 'pid %s since %s in %s: %s\n' "$$" "$(date -u +%FT%TZ)" "$PWD" "$holder_prog" > "$HOLDER" || {
-  echo "heavy: warning: cannot write holder $HOLDER (${origins[lock]}); continuing" >&2;
+{ exec 9>"$LOCK"; } || { echo "heavy: cannot open lock $LOCK (${origins[lock]})" >&2; exit 64; }
+ext mkdir -p -- "$LEDGER" && { exec 8>"$LEDGER/lock"; } || {
+  echo "heavy: cannot create or open run ledger $LEDGER (${origins[lock]})" >&2; exit 64;
 }
-waited=0
-while [ "$(avail_mb)" -lt "$MIN_AVAIL_MB" ]; do
-  [ "$waited" -lt "$WAIT_MAX_S" ] || { echo "heavy: memory still below ${MIN_AVAIL_MB} MB after ${WAIT_MAX_S}s" >&2; exit 75; }
-  [ $((waited % 60)) -ne 0 ] || echo "heavy: $(avail_mb) MB available, waiting for ${MIN_AVAIL_MB}" >&2
-  delay=$((WAIT_MAX_S - waited)); [ "$delay" -le 10 ] || delay=10
-  sleep "$delay"; waited=$((waited + delay))
-done
-unit="heavy-$$-$(date +%s)"
-avail_start=$(avail_mb)
-cap_mb=$((max_bytes / 1024 / 1024))
-room_mb=$((avail_start - RESERVE_MB))
-[ "$cap_mb" -le "$room_mb" ] || cap_mb=$room_mb
-[ "$cap_mb" -gt 0 ] || { echo 'heavy: no RAM left after reserve' >&2; exit 75; }
-cap=$cap_mb
-echo "heavy: effective cap ${cap_mb} MB (${avail_start} MB available, ${RESERVE_MB} MB reserved)" >&2
-# Probe before executing the build: a missing user bus must not prevent it from running.
-if [ "${HEAVY_SKIP_SYSTEMD:-0}" = 1 ] || ! systemd-run --user --scope --quiet --unit="$unit-probe" -- true 9>&- 2>/dev/null; then
-  cap=none
-  echo 'heavy: systemd scope unavailable or skipped; running uncapped, still under the lock' >&2
-fi
-if [ "$cap" != none ]; then
-  cg="/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/app.slice/$unit.scope"
-  peak_file=$(mktemp "$state/heavy-peak.XXXXXX") || {
-    echo "heavy: cannot create peak sample in $state (${origins[state_dir]})" >&2; exit 64;
-  }
-  ( while sleep 1; do cat "$cg/memory.peak" > "$peak_file.tmp" 2>/dev/null && mv -f "$peak_file.tmp" "$peak_file"; done ) 9>&- &
-  sampler=$!
-fi
-start=$(date +%s)
-set +e
-if [ "$cap" = none ]; then
-  "$@" 9>&-
-else
-  systemd-run --user --scope --quiet --unit="$unit" -p MemoryMax="${cap_mb}M" -p MemorySwapMax=1G -- "$@" 9>&-
-fi
-rc=$?
-set -e
-peak_json=null
-if [ -n "$sampler" ]; then
-  kill "$sampler" 2>/dev/null || true
-  wait "$sampler" 2>/dev/null || true
-  sampler=
-  peak_bytes=$(cat "$peak_file" 2>/dev/null || true)
-  if [[ "$peak_bytes" =~ ^[0123456789]+$ ]] && [ "${#peak_bytes}" -le 18 ]; then
-    peak_json=$(( 10#$peak_bytes / 1024 / 1024 ))
+mutex_open=1
+take_mutex() {
+  # Uncontended bookkeeping consumes no mutex-wait budget.
+  flock -n 8 && return 0
+  local before=$SECONDS grace=$((WAIT_MAX_S - waited))
+  [ "$grace" -ge 2 ] || grace=2
+  if flock -w "$grace" 8; then waited=$((waited + SECONDS - before)); return 0; fi
+  waited=$((waited + SECONDS - before))
+  ledger_busy=1
+  echo "heavy: the run ledger is busy ($LEDGER)" >&2
+  exit 75
+}
+# Check nesting before probing or joining; mutex contention uses the wait budget.
+take_mutex
+if [[ "${HEAVY_RUN:-}" = "$LEDGER/"*.run && "${HEAVY_RUN#"$LEDGER/"}" != */* ]]; then
+  if { exec 7<"$HEAVY_RUN"; } 2>/dev/null; then
+    nested=0
+    if parse_entry "$HEAVY_RUN" && [ "$e_state" = running ]; then
+      if ! flock -n 7 || { [ "$e_unit" != none ] && scope_live "$e_unit"; }; then nested=1; fi
+    fi
+    exec 7>&-
+    if [ "$nested" = 1 ]; then
+      flock -u 8
+      exec 7>&- 8>&- 9>&-
+      mutex_open=0
+      echo 'heavy: already inside a heavy run on this lock; running the command directly' >&2
+      set +e
+      ext "$@"
+      exit "$?"
+    fi
   fi
 fi
+flock -u 8
+mode=exclusive entry_unit=$unit mode_message=
+if [ "${HEAVY_SKIP_SYSTEMD:-0}" = 1 ] || ! ext systemd-run --user --scope --quiet --unit="$unit-probe" -- true 2>/dev/null; then
+  entry_unit=none
+  mode_message='systemd scope unavailable or skipped; running uncapped, still under the lock'
+else
+  controllers=
+  IFS= read -r controllers 2>/dev/null < "$app_cg/cgroup.controllers" || true
+  if [[ " $controllers " != *' memory '* ]]; then
+    mode_message='memory controller not available for user scopes; running alone'
+  else
+    mode=budget
+    for ancestor in "$CGROOT/user.slice" "$CGROOT/user.slice/user-$uid.slice" "$user_cg" "$app_cg"; do
+      limit=
+      IFS= read -r limit 2>/dev/null < "$ancestor/memory.max" || true
+      if [[ "$limit" =~ ^[0123456789]+$ ]]; then
+        limit_mb=$(ext awk '{printf "%.0f", int($0 / 1048576)}' <<< "$limit")
+        mode_message="memory limit on ${ancestor##*/} ($limit_mb MB); running alone"
+        mode=exclusive; break
+      fi
+    done
+  fi
+fi
+holder_prog=$prog
+[ "$log_commands" != true ] || holder_prog=$*
+holder_line="pid $$ since $(ext date -u +%FT%TZ) in $PWD: $holder_prog"
+take_mutex
+sweep
+ticket=1
+for path in "$LEDGER"/*.run; do
+  filename=${path##*/}; old_ticket=${filename%%-*}
+  if [[ "$old_ticket" =~ ^[123456789][0123456789]{0,17}$ ]] && [ "$old_ticket" -ge "$ticket" ]; then ticket=$((old_ticket + 1)); fi
+done
+entry=$LEDGER/$ticket-$$-${unit##*-}-$RANDOM.run
+{ exec 7>"$entry"; } && flock -n 7 && write_entry waiting 0 || { echo 'heavy: cannot create run entry' >&2; exit 75; }
+flock -u 8
+last_reason= next_message=0
+while :; do
+  take_mutex
+  sweep
+  parse_entry "$entry" || { echo 'heavy: own run entry is corrupt' >&2; exit 75; }
+  n=0 held=0 reservers=0 older=0 exclusive=0 count_limit=$MAX_RUNS
+  orphan_units= orphan_exclusive=
+  for path in "$LEDGER"/*.run; do
+    [ "$path" != "$entry" ] || continue
+    if ! parse_entry "$path"; then n=$((n + 1)); exclusive=1; continue; fi
+    if [ "$e_state" = waiting ]; then
+      [ "$e_ticket" -ge "$ticket" ] || older=$((older + 1))
+    elif [ "$e_state" = running ]; then
+      n=$((n + 1)); [ "$e_mode" != exclusive ] || exclusive=1
+      if [ -n "${orphaned[$path]:-}" ]; then
+        orphan_units+="${orphan_units:+, }$e_unit.scope"
+        [ "$e_mode" != exclusive ] || orphan_exclusive+="${orphan_exclusive:+, }$e_unit.scope"
+      fi
+      if [ "$e_limit" != 0 ] && { [ "$count_limit" = 0 ] || [ "$e_limit" -lt "$count_limit" ]; }; then count_limit=$e_limit; fi
+    fi
+    if [ "$e_state" = running ] && [ "$e_unit" != none ]; then
+      held=$((held + e_cap)); reservers=$((reservers + 1))
+    fi
+  done
+  avail_start=$(ext avail_mb) || { echo "heavy: invalid MemAvailable in $meminfo (HEAVY_MEMINFO)" >&2; exit 64; }
+  effective=$((avail_start - held)); need=$MIN_AVAIL_MB
+  cap_mb=$((max_bytes / 1024 / 1024))
+  reason= message=
+  if [ "$older" -gt 0 ]; then
+    reason=line; message="waiting in line behind $older earlier run(s)"
+  elif { [ "$mode" = exclusive ] && [ "$n" -gt 0 ]; } || [ "$exclusive" = 1 ]; then reason=lock
+  elif [ "$mode" = budget ] && [ "$count_limit" != 0 ] && [ "$((n + 1))" -gt "$count_limit" ]; then
+    reason=slot; message="waiting for a run slot: $n running, max_runs $count_limit"
+  else
+    if [ "$reservers" = 0 ]; then
+      room=$((effective - RESERVE_MB)); [ "$cap_mb" -le "$room" ] || cap_mb=$room
+      if [ "$effective" -ge "$MIN_AVAIL_MB" ] && [ "$cap_mb" -le 0 ] && [ "$reservers" = 0 ]; then
+        echo 'heavy: no RAM left after reserve' >&2; exit 75
+      fi
+    else
+      [ "$need" -ge "$((cap_mb + RESERVE_MB))" ] || need=$((cap_mb + RESERVE_MB))
+    fi
+    if [ "$effective" -lt "$need" ] || [ "$cap_mb" -le 0 ]; then
+      if [ "$reservers" = 0 ]; then
+        reason=solo_memory; message="$avail_start MB available, waiting for $MIN_AVAIL_MB"
+      else
+        reason=memory; message="waiting for memory: $effective of $need MB free ($avail_start MB available, $held MB held by $reservers other run(s))"
+      fi
+    else
+      lock_mode=-s; [ "$mode" != exclusive ] || lock_mode=-x
+      if flock "$lock_mode" -n 9; then
+        running=1
+        holder_line="pid $$ since $(ext date -u +%FT%TZ) in $PWD: $holder_prog"
+        write_entry running "$cap_mb" || { echo 'heavy: cannot update run entry' >&2; exit 75; }
+        rewrite_holder
+        runs_at_start=$n held_mb_at_start=$held wait_secs=$waited
+        cg=$app_cg/$unit.scope
+        flock -u 8
+        break
+      else reason=lock; fi
+    fi
+  fi
+  if [ "$reason" = lock ]; then message="waiting for the lock, held by: $(ext cat "$HOLDER" 2>/dev/null || echo unknown)"; fi
+  suffix=
+  case "$reason" in
+    memory|slot) [ -z "$orphan_units" ] || suffix="; orphaned: $orphan_units" ;;
+    lock)
+      if [ "$mode" = exclusive ]; then blockers=$orphan_units; else blockers=$orphan_exclusive; fi
+      [ -z "$blockers" ] || suffix="; orphaned: $blockers"
+      ;;
+  esac
+  message+=$suffix
+  flock -u 8
+  if { [ "$reason" != solo_memory ] || [ "$waited" -lt "$WAIT_MAX_S" ]; } &&
+     { [ "$reason" != "$last_reason" ] || [ "$waited" -ge "$next_message" ]; }; then
+    echo "heavy: $message" >&2; last_reason=$reason; next_message=$((waited + 60))
+  fi
+  if [ "$waited" -ge "$WAIT_MAX_S" ]; then
+    case "$reason" in
+      lock) echo "heavy: lock still held after ${WAIT_MAX_S}s$suffix" >&2 ;;
+      solo_memory) echo "heavy: memory still below ${MIN_AVAIL_MB} MB after ${WAIT_MAX_S}s" >&2 ;;
+      *) echo "heavy: still waiting after ${WAIT_MAX_S}s: $message" >&2 ;;
+    esac
+    exit 75
+  fi
+  delay=$((WAIT_MAX_S - waited)); [ "$delay" -le 2 ] || delay=2
+  ext sleep "$delay"; waited=$((waited + delay))
+done
+if [ "$reservers" = 0 ]; then
+  echo "heavy: effective cap $cap_mb MB ($avail_start MB available, $RESERVE_MB MB reserved)" >&2
+else
+  echo "heavy: effective cap $cap_mb MB ($avail_start MB available, $held MB held by $reservers other run(s), $RESERVE_MB MB reserved)" >&2
+fi
+[ -z "$mode_message" ] || echo "heavy: $mode_message" >&2
+cap=$cap_mb
+if [ "$entry_unit" = none ]; then cap=none; else
+  peak_file=$(ext mktemp "$state/heavy-peak.XXXXXX") || { echo "heavy: cannot create peak sample in $state (${origins[state_dir]})" >&2; exit 64; }
+  ( while sleep 1; do cat "$cg/memory.peak" 2>/dev/null > "$peak_file.tmp" && mv -f "$peak_file.tmp" "$peak_file"; done ) 7>&- 8>&- 9>&- &
+  sampler=$!
+fi
+start=$(ext date +%s)
+export HEAVY_RUN=$entry
+command_started=1
+set +e
+if [ "$cap" = none ]; then
+  ext "$@"
+else
+  ext systemd-run --user --scope --quiet --unit="$unit" -p MemoryMax="${cap_mb}M" -p MemorySwapMax=0 -- "$@"
+fi
+rc=$?
+end=$(ext date +%s)
+# Post-command failures cannot change the completed command's status.
+finish_entry
+peak_json=null
+if [ -n "$sampler" ]; then
+  kill "$sampler" 2>/dev/null; wait "$sampler" 2>/dev/null; sampler=
+  peak_bytes=$(ext cat "$peak_file" 2>/dev/null)
+  if [[ "$peak_bytes" =~ ^[0123456789]+$ ]] && [ "${#peak_bytes}" -le 18 ]; then peak_json=$((10#$peak_bytes / 1024 / 1024)); fi
+fi
 if [ "$rc" = 137 ] && [ "$cap" != none ]; then
-  if [ "$peak_json" = null ]; then peak_text='peak unknown'; else peak_text="peak ${peak_json} MB"; fi
-  echo "heavy: killed at the ${cap_mb} MB cap ($peak_text)" >&2
+  if [ "$peak_json" = null ]; then peak_text='peak unknown'; else peak_text="peak $peak_json MB"; fi
+  echo "heavy: killed at the $cap_mb MB cap ($peak_text)" >&2
 fi
 cmd_args=()
 [ "$log_commands" != true ] || cmd_args=(--arg cmd "$*")
-if ! jq -nc --arg ts "$(date -u +%FT%TZ)" --arg cwd "$PWD" --arg prog "$prog" --argjson rc "$rc" \
-  --argjson secs "$(( $(date +%s) - start ))" --argjson peak "$peak_json" --argjson avail "$avail_start" \
-  --arg cap "$cap" --argjson cap_mb "$cap_mb" ${cmd_args[@]+"${cmd_args[@]}"} \
-  '{ts:$ts,cwd:$cwd,prog:$prog,rc:$rc,secs:$secs,peak_mb:$peak,avail_mb_at_start:$avail,cap:$cap,effective_cap_mb:$cap_mb} +
-   (if $ARGS.named | has("cmd") then {cmd:$ARGS.named.cmd} else {} end)' >> "$RUNLOG" 2>/dev/null; then
-  echo "heavy: warning: could not write run log to $RUNLOG (jq and a writable log are required)" >&2
+log_line=$(ext jq -nc --arg ts "$(ext date -u +%FT%TZ)" --arg cwd "$PWD" --arg prog "$prog" --argjson rc "$rc" \
+  --argjson secs "$((end - start))" --argjson peak "$peak_json" --argjson avail "$avail_start" \
+  --arg cap "$cap" --argjson cap_mb "$cap_mb" --argjson wait_secs "$wait_secs" --argjson runs "$runs_at_start" \
+  --argjson held "$held_mb_at_start" ${cmd_args[@]+"${cmd_args[@]}"} \
+  '{ts:$ts,cwd:$cwd,prog:$prog,rc:$rc,secs:$secs,peak_mb:$peak,avail_mb_at_start:$avail,cap:$cap,effective_cap_mb:$cap_mb,
+    wait_secs:$wait_secs,runs_at_start:$runs,held_mb_at_start:$held} +
+   (if $ARGS.named | has("cmd") then {cmd:$ARGS.named.cmd} else {} end)' 2>/dev/null)
+log_ok=0
+if [ -n "$log_line" ] && { exec 6>>"$RUNLOG"; } 2>/dev/null; then
+  if flock -w 10 6; then
+    printf '%s\n' "$log_line" >&6 && log_ok=1
+  fi
+  exec 6>&-
 fi
+if [ "$log_ok" = 0 ]; then echo "heavy: warning: could not write run log to $RUNLOG (jq and a writable log are required)" >&2; fi
 exit "$rc"

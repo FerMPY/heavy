@@ -9,32 +9,41 @@ export HEAVY_STATE_DIR=$XDG_STATE_HOME/heavy
 secret=$'printf "%s" "TOKEN=secret"\ntrue'
 check 'quoted multiline command runs' expect_rc 0 "$heavy" bash -c "$secret"
 log=$HEAVY_STATE_DIR/heavy-runs.jsonl
-check 'exact JSON contract keys' jq -e 'keys == (["ts","cwd","prog","rc","secs","peak_mb","avail_mb_at_start","cap","effective_cap_mb"]|sort)' "$log"
+check 'exact JSON contract keys' jq -e 'keys == (["ts","cwd","prog","rc","secs","peak_mb","avail_mb_at_start","cap","effective_cap_mb","wait_secs","runs_at_start","held_mb_at_start"]|sort)' "$log"
 check 'program basename and uncapped fields' jq -e '.prog == "bash" and .rc == 0 and .cap == "none" and .peak_mb == null' "$log"
 check 'no secret or command text' bash -c '! grep -E "secret|TOKEN|printf" "$1"' _ "$log"
 export HEAVY_LOG_COMMANDS=true
 check 'command logging enabled' expect_rc 0 "$heavy" bash -c "$secret"
-check 'command is valid JSON and preserved exactly' jq -se --arg cmd "bash -c $secret" 'last.cmd == $cmd and (last|keys|length) == 10' "$log"
+check 'command is valid JSON and preserved exactly' jq -se --arg cmd "bash -c $secret" 'last.cmd == $cmd and (last|keys|length) == 13' "$log"
 export HEAVY_LOG_COMMANDS=false
 check 'command status propagated' expect_rc 23 "$heavy" bash -c 'exit 23'
 check 'nonzero status logged' jq -se 'last.rc == 23' "$log"
 # Two unrelated projects must still serialize through the same machine lock.
-(cd "$TEST_TMP/one"; "$heavy" bash -c 'touch "$1"; sleep 1; touch "$2"' _ "$TEST_TMP/started" "$TEST_TMP/ended") > "$TEST_TMP/first.out" 2> "$TEST_TMP/first.err" &
+(cd "$TEST_TMP/one"; "$heavy" bash -c 'touch "$1"; timeout 20 bash -c '\''until test -f "$1"; do sleep .02; done'\'' _ "$3"; touch "$2"' _ "$TEST_TMP/started" "$TEST_TMP/ended" "$TEST_TMP/first.release") > "$TEST_TMP/first.out" 2> "$TEST_TMP/first.err" &
 first=$!
-for ((i=0; i<200; i++)); do [ ! -f "$TEST_TMP/started" ] || break; sleep .01; done
+timeout 20 bash -c 'until test -f "$1"; do sleep .02; done' _ "$TEST_TMP/started"
 check 'first holds a private holder record' bash -c '! grep -E "touch|sleep" "$1" && grep -E "bash$" "$1"' _ "$HEAVY_STATE_DIR/heavy.lock.holder"
 (cd "$TEST_TMP/two"; "$heavy" bash -c 'test -f "$1" && touch "$2"' _ "$TEST_TMP/ended" "$TEST_TMP/second") > "$TEST_TMP/second.out" 2> "$TEST_TMP/second.err" &
 second=$!
+legacy_waiter() {
+  grep -q 'waiting for the lock' "$TEST_TMP/second.err" &&
+    grep -q ' waiting ' "$HEAVY_STATE_DIR/heavy.lock.runs/"*.run &&
+    test ! -f "$TEST_TMP/second"
+}
+for ((end=SECONDS+20; SECONDS<end;)); do legacy_waiter && break; sleep .02; done
+check 'second project waited' legacy_waiter
+touch "$TEST_TMP/first.release"
 wait "$first"
 second_rc=0
 wait "$second" || second_rc=$?
 check 'second project exits successfully after serialization' test "$second_rc" = 0
-check 'second project waited' grep -E -q 'waiting for the lock' "$TEST_TMP/second.err"
 check 'second began after first ended' test -f "$TEST_TMP/second"
-check 'background child can outlive wrapper' expect_rc 0 "$heavy" bash -c 'sleep 4 > /dev/null 2>&1 & echo $! > "$1"' _ "$TEST_TMP/child.pid"
+child_command='timeout 20 bash -c '\''until test -f "$1"; do sleep .02; done'\'' _ "$1"; touch "$2"'
+check 'background child can outlive wrapper' expect_rc 0 "$heavy" bash -c 'bash -c "$2" _ "$3" "$4" > /dev/null 2>&1 & echo $! > "$1"' _ "$TEST_TMP/child.pid" "$child_command" "$TEST_TMP/child.release" "$TEST_TMP/child.ended"
 check 'background child is still alive' kill -0 "$(cat "$TEST_TMP/child.pid")"
 check 'child did not inherit lock' expect_rc 0 env HEAVY_WAIT_MAX_S=0 "$heavy" true
-kill "$(cat "$TEST_TMP/child.pid")" 2>/dev/null || true
+touch "$TEST_TMP/child.release"
+timeout 20 bash -c 'until test -f "$1"; do sleep .02; done' _ "$TEST_TMP/child.ended"
 check 'usage exit' expect_rc 64 "$heavy"
 printf 'MemTotal: 67108864 kB\nMemAvailable: 4194304 kB\n' > "$TEST_TMP/low-meminfo"
 check 'memory timeout exit' expect_rc 75 env HEAVY_MEMINFO="$TEST_TMP/low-meminfo" HEAVY_MIN_AVAIL_MB=8192 HEAVY_RESERVE_MB=0 HEAVY_WAIT_MAX_S=0 "$heavy" touch "$TEST_TMP/timeout-command"
@@ -50,7 +59,17 @@ while [ "$1" != -- ]; do
   shift
 done
 shift
-exec "$@"
+if [[ "$unit" == *-probe ]]; then exec "$@"; fi
+cg=$TEST_APP_CG/$unit.scope
+mkdir -p "$cg"
+printf 'populated 1\nfrozen 0\n' > "$cg/cgroup.events"
+printf '%s\n' "$$" > "$cg/cgroup.procs"
+if [ "${TEST_PEAK_EMPTY:-0}" != 1 ]; then printf '5242880\n' > "$cg/memory.peak"; fi
+"$@"
+rc=$?
+printf 'populated 0\nfrozen 0\n' > "$cg/cgroup.events"
+(sleep .1; rm -rf "$cg") > /dev/null 2>&1 &
+exit "$rc"
 STUB
 chmod +x "$TEST_TMP/bin/systemd-run"
 export SYSTEMD_CALLS=$TEST_TMP/systemd.calls
@@ -143,7 +162,7 @@ validation() {
 for value in 0 08 1m 1.5G -1 invalid 999999999999999999999999999P 1024; do
   check "mem_max validation $value and sources" validation mem_max "$value" HEAVY_MEM_MAX
 done
-for key in min_avail_mb reserve_mb wait_max_s; do
+for key in min_avail_mb reserve_mb wait_max_s max_runs; do
   env_name=HEAVY_${key^^}
   for value in 08 -1 abc 10000000000; do
     check "$key validation $value and sources" validation "$key" "$value" "$env_name"
@@ -186,9 +205,9 @@ check 'numeric logging exact command' jq -se --arg cmd "bash -c $secret" 'last.c
 check 'double dash command' expect_rc 0 "$heavy" -- "$TEST_SANDBOX/bin/true"
 check 'double dash prog basename' jq -se 'last.prog == "true"' "$XDG_STATE_HOME/heavy/heavy-runs.jsonl"
 check 'double dash requires command' expect_rc 64 "$heavy" --
-check 'version exact' bash -c 'test "$("$1" --version)" = "heavy 0.1.0"' _ "$heavy"
+check 'version exact' bash -c 'test "$("$1" --version)" = "heavy 0.2.0"' _ "$heavy"
 check 'help exits zero' expect_rc 0 "$heavy" --help
-for setting in CONFIG STATE_DIR LOCK RUNLOG MEM_MAX MIN_AVAIL_MB RESERVE_MB WAIT_MAX_S LOG_COMMANDS SKIP_SYSTEMD; do
+for setting in CONFIG STATE_DIR LOCK RUNLOG MEM_MAX MIN_AVAIL_MB RESERVE_MB WAIT_MAX_S LOG_COMMANDS SKIP_SYSTEMD MAX_RUNS CGROUP_ROOT; do
   check "help lists HEAVY_$setting" grep -Fq "HEAVY_$setting" "$TEST_TMP/out"
 done
 check 'short help' expect_rc 0 "$heavy" -h
@@ -216,13 +235,23 @@ while [ "$1" != -- ]; do
   shift
 done
 shift
-exec "$@"
+if [[ "$unit" == *-probe ]]; then exec "$@"; fi
+cg=$TEST_APP_CG/$unit.scope
+mkdir -p "$cg"
+printf 'populated 1\nfrozen 0\n' > "$cg/cgroup.events"
+printf '%s\n' "$$" > "$cg/cgroup.procs"
+if [ "${TEST_PEAK_EMPTY:-0}" != 1 ]; then printf '5242880\n' > "$cg/memory.peak"; fi
+"$@"
+rc=$?
+printf 'populated 0\nfrozen 0\n' > "$cg/cgroup.events"
+(sleep .1; rm -rf "$cg") > /dev/null 2>&1 &
+exit "$rc"
 STUB
 check 'capped status 137' expect_rc 137 env HEAVY_SKIP_SYSTEMD=0 "$heavy" bash -c 'sleep 1.2; exit 137'
 check 'cap kill diagnostic' grep -Eq 'killed at the [0-9]+ MB cap \(peak 5 MB\)' "$TEST_TMP/err"
 check 'sampled peak logged' jq -se 'last.peak_mb == 5 and last.rc == 137' "$XDG_STATE_HOME/heavy/heavy-runs.jsonl"
 check 'sampler ran with fd 9 closed' bash -c 'test -f "$1" && test ! -e "$2"' _ "$SAMPLER_SEEN" "$SAMPLER_FD_LEAK"
-check 'scope swap and memory flags' grep -Eq -- '-p MemoryMax=[0-9]+M -p MemorySwapMax=1G --' "$SYSTEMD_CALLS"
+check 'scope swap and memory flags' grep -Eq -- '-p MemoryMax=[0-9]+M -p MemorySwapMax=0 --' "$SYSTEMD_CALLS"
 check 'peak temp files removed' bash -c 'shopt -s nullglob; files=("$1"/heavy-peak.*); test "${#files[@]}" = 0' _ "$XDG_STATE_HOME/heavy"
 check 'TERM status and cleanup' expect_rc 143 "$heavy" bash -c 'kill -TERM "$PPID"'
 check 'TERM holder cleaned' test ! -e "$XDG_STATE_HOME/heavy/heavy.lock.holder"
@@ -248,7 +277,7 @@ printf 'mem_max=35M\n' > "$cfg"
 check 'empty env uses config' expect_rc 0 env HEAVY_MEM_MAX= "$heavy" true
 check 'empty env winning value' jq -se 'last.effective_cap_mb == 35' "$XDG_STATE_HOME/heavy/heavy-runs.jsonl"
 printf '' > "$cfg"
-# Fast simulated polling retains the production ten-second cadence and minute messages.
+# Fast simulated polling retains the production two-second cadence and minute messages.
 export POLL_CALLS=$TEST_TMP/poll-calls
 cat > "$TEST_TMP/bin/sleep" <<'STUB'
 #!/usr/bin/env bash
@@ -257,19 +286,23 @@ STUB
 check 'memory wait polling timeout' expect_rc 75 env HEAVY_MEMINFO="$TEST_TMP/low-meminfo" HEAVY_MIN_AVAIL_MB=8192 HEAVY_RESERVE_MB=0 HEAVY_WAIT_MAX_S=61 "$heavy" touch "$TEST_TMP/poll-command"
 check 'polling timeout diagnostic' grep -Fq 'memory still below' "$TEST_TMP/err"
 check 'polling timeout never executes command' test ! -e "$TEST_TMP/poll-command"
-check 'ten-second poll and remaining delay' bash -c 'mapfile -t delays < "$1"; test "${delays[*]}" = "10 10 10 10 10 10 1"' _ "$POLL_CALLS"
+check 'ten-second poll and remaining delay' bash -c 'mapfile -t delays < "$1"; test "${delays[*]}" = "2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 2 1"' _ "$POLL_CALLS"
 check 'memory message every sixty seconds' bash -c 'test "$(grep -c "MB available, waiting for" "$1")" = 2' _ "$TEST_TMP/err"
 rm -f "$TEST_TMP/bin/sleep"
 # Command logging applies to the holder as well as the completed log.
-"$heavy" -- bash -c 'touch "$1"; sleep 1' _ "$TEST_TMP/logging-started" > "$TEST_TMP/holder-out" 2> "$TEST_TMP/holder-err" &
+holder_command='touch "$1"; timeout 20 bash -c '\''until test -f "$1"; do sleep .02; done'\'' _ "$2"'
+"$heavy" -- bash -c "$holder_command" _ "$TEST_TMP/logging-started" "$TEST_TMP/holder.release" > "$TEST_TMP/holder-out" 2> "$TEST_TMP/holder-err" &
 holder_pid=$!
-for ((i=0; i<200; i++)); do [ ! -f "$TEST_TMP/logging-started" ] || break; sleep .01; done
+timeout 20 bash -c 'until test -f "$1"; do sleep .02; done' _ "$TEST_TMP/logging-started"
 check 'holder cleaned only after owner exit' test -f "$XDG_STATE_HOME/heavy/heavy.lock.holder"
+touch "$TEST_TMP/holder.release"
 wait "$holder_pid"
-HEAVY_LOG_COMMANDS=1 "$heavy" bash -c 'touch "$1"; sleep 1' _ "$TEST_TMP/full-holder-started" > "$TEST_TMP/holder-out" 2> "$TEST_TMP/holder-err" &
+rm -f "$TEST_TMP/holder.release"
+HEAVY_LOG_COMMANDS=1 "$heavy" bash -c "$holder_command" _ "$TEST_TMP/full-holder-started" "$TEST_TMP/holder.release" > "$TEST_TMP/holder-out" 2> "$TEST_TMP/holder-err" &
 holder_pid=$!
-for ((i=0; i<200; i++)); do [ ! -f "$TEST_TMP/full-holder-started" ] || break; sleep .01; done
-check 'holder full command when logging enabled' grep -Fq 'bash -c touch "$1"; sleep 1' "$XDG_STATE_HOME/heavy/heavy.lock.holder"
+timeout 20 bash -c 'until test -f "$1"; do sleep .02; done' _ "$TEST_TMP/full-holder-started"
+check 'holder full command when logging enabled' grep -Fq "bash -c $holder_command" "$XDG_STATE_HOME/heavy/heavy.lock.holder"
+touch "$TEST_TMP/holder.release"
 wait "$holder_pid"
 check 'owner holder removed' test ! -e "$XDG_STATE_HOME/heavy/heavy.lock.holder"
 # Exercise the README's install and usage commands with local command fixtures.
@@ -303,7 +336,7 @@ readme_commands() {
     test -L "$HOME/.local/bin/heavy"
     test "$(realpath "$HOME/.local/bin/heavy")" = "$PWD/heavy"
     export PATH="$HOME/.local/bin:$PATH"
-    test "$(heavy --version)" = "heavy 0.1.0"
+    test "$(heavy --version)" = "heavy 0.2.0"
     mkdir -p "$HOME/.local/bin"
     ln -sf "$PWD/heavy" "$HOME/.local/bin/heavy"
     heavy npm test
@@ -333,6 +366,7 @@ mem_max = 4G
 min_avail_mb = 2048
 reserve_mb = 512
 wait_max_s = 1800
+max_runs = 2
 log_commands = false
 state_dir = "~/.local/state/heavy"
 CONFIG
@@ -473,13 +507,11 @@ printf '' > "$cfg"
 check 'missing peak capped status 137' expect_rc 137 env TEST_PEAK_EMPTY=1 HEAVY_SKIP_SYSTEMD=0 "$heavy" bash -c 'sleep 1.2; exit 137'
 check 'missing peak diagnostic is unknown' grep -Fq '(peak unknown)' "$TEST_TMP/err"
 check 'missing peak logged as null' jq -se 'last.peak_mb == null and last.cap != "none" and last.rc == 137' "$XDG_STATE_HOME/heavy/heavy-runs.jsonl"
-check 'cgroup stub rejects wrong scope path' bash -c 'test -z "$(cat /sys/fs/cgroup/wrong/memory.peak)"'
-uid=$(id -u)
-unit=$(cat "$SYSTEMD_UNIT_FILE")
-check 'cgroup stub reads only recorded scope' bash -c 'test "$(cat "$1")" = 5242880' _ "/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service/app.slice/$unit.scope/memory.peak"
+check 'peak read from admitted scope under fake root' jq -se 'map(select(.peak_mb == 5 and .cap != "none")) | length > 0' "$XDG_STATE_HOME/heavy/heavy-runs.jsonl"
+check 'missing admitted scope peak stays null' jq -se 'last.peak_mb == null' "$XDG_STATE_HOME/heavy/heavy-runs.jsonl"
 printf '' > "$SYSTEMD_CALLS"
 check 'limited effective cap passed to systemd' expect_rc 0 env HEAVY_SKIP_SYSTEMD=0 HEAVY_MEMINFO="$TEST_TMP/eight" HEAVY_RESERVE_MB=8000 "$heavy" true
-check 'limited systemd MemoryMax is 192M' grep -Fq -- '-p MemoryMax=192M -p MemorySwapMax=1G -- true' "$SYSTEMD_CALLS"
+check 'limited systemd MemoryMax is 192M' grep -Fq -- '-p MemoryMax=192M -p MemorySwapMax=0 -- true' "$SYSTEMD_CALLS"
 check 'limited cap stderr reports available and reserve' grep -Fq 'effective cap 192 MB (8192 MB available, 8000 MB reserved)' "$TEST_TMP/err"
 printf 'MemTotal: 8388608 kB\nMemAvailable: 3072000 kB\n' > "$TEST_TMP/eight-available"
 check 'derived start threshold allows 3000 MB immediately' expect_rc 0 env -u HEAVY_MIN_AVAIL_MB HEAVY_MEMINFO="$TEST_TMP/eight-available" HEAVY_WAIT_MAX_S=0 "$heavy" true
@@ -495,3 +527,33 @@ for home_mode in unset empty; do
   check "help with HOME $home_mode explains state default" grep -Eq 'HEAVY_STATE_DIR +state_dir +\(needs HOME or an absolute XDG_STATE_HOME\)$' "$TEST_TMP/out"
 done
 check 'suite environment excludes startup and Python overrides' bash -c 'for key in BASH_ENV ENV CDPATH SHELLOPTS BASHOPTS PYTHONPATH PYTHONHOME; do ! env | grep -q "^$key=" || exit 1; done; test "$PYTHONNOUSERSITE" = 1'
+
+# Keep solo admission stderr byte-for-byte compatible with the prior release.
+if git -C "$TEST_ROOT" show 8b77ad7:heavy > "$TEST_TMP/old-heavy"; then
+  chmod +x "$TEST_TMP/old-heavy"
+  compare_solo_stderr() {
+    local scenario=$1 want=0
+    local -a settings=(HEAVY_CONFIG=/dev/null HEAVY_SKIP_SYSTEMD=1 HEAVY_MEM_MAX=100M HEAVY_RESERVE_MB=20 HEAVY_MIN_AVAIL_MB=0 HEAVY_WAIT_MAX_S=0 HEAVY_LOCK="$TEST_TMP/message.lock")
+    case "$scenario" in
+      memory) settings+=(HEAVY_MIN_AVAIL_MB=40000); want=75 ;;
+      lock)
+        exec 5>"$TEST_TMP/message.lock"; flock -x 5
+        printf 'fixture holder\n' > "$TEST_TMP/message.lock.holder"; want=75
+        ;;
+    esac
+    expect_rc "$want" env "${settings[@]}" "$TEST_TMP/old-heavy" true || return 1
+    cp "$TEST_TMP/err" "$TEST_TMP/old.err"
+    expect_rc "$want" env "${settings[@]}" "$heavy" true || return 1
+    exec 5>&-
+    python3 - "$TEST_TMP/old.err" "$TEST_TMP/err" <<'PYTHON'
+import pathlib,sys
+old,new=(pathlib.Path(p).read_bytes().splitlines(keepends=True) for p in sys.argv[1:])
+assert old == new, (old,new)
+PYTHON
+  }
+  check 'solo uncapped stderr matches v0.1 line by line' compare_solo_stderr uncapped
+  check 'solo memory timeout stderr matches v0.1 line by line' compare_solo_stderr memory
+  check 'lock timeout stderr matches v0.1 line by line' compare_solo_stderr lock
+else
+  echo 'skip: v0.1 stderr comparisons (history unavailable)'
+fi

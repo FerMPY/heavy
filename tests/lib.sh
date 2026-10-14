@@ -47,21 +47,15 @@ cat > "$TEST_TMP/bin/systemd-run" <<'STUB'
 exit 1
 STUB
 chmod +x "$TEST_TMP/bin/systemd-run"
-# Supply the cgroup peak from a fixture; no test reads a real scope.
-export REAL_CAT=$TEST_SANDBOX/bin/cat SYSTEMD_UNIT_FILE=$TEST_TMP/scope-unit
-cat > "$TEST_TMP/bin/cat" <<'STUB'
-#!/usr/bin/env bash
-case "${1:-}" in
-  /sys/fs/cgroup/*)
-    unit=$("$REAL_CAT" "$SYSTEMD_UNIT_FILE" 2>/dev/null) || exit 0
-    uid=$(id -u)
-    expected="/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service/app.slice/$unit.scope/memory.peak"
-    if [ "$1" = "$expected" ] && [ "${TEST_PEAK_EMPTY:-0}" != 1 ]; then printf '5242880\n'; fi
-    ;;
-  *) exec "$REAL_CAT" "$@" ;;
-esac
-STUB
-chmod +x "$TEST_TMP/bin/cat"
+# Every cgroup read goes into this suite's private filesystem tree.
+export HEAVY_CGROUP_ROOT=$TEST_TMP/cgroup SYSTEMD_UNIT_FILE=$TEST_TMP/scope-unit
+uid=$(id -u)
+export TEST_APP_CG=$HEAVY_CGROUP_ROOT/user.slice/user-$uid.slice/user@$uid.service/app.slice
+mkdir -p "$TEST_APP_CG"
+printf 'cpu io memory pids\n' > "$TEST_APP_CG/cgroup.controllers"
+for path in "$HEAVY_CGROUP_ROOT/user.slice" "$HEAVY_CGROUP_ROOT/user.slice/user-$uid.slice" "${TEST_APP_CG%/*}" "$TEST_APP_CG"; do
+  printf 'max\n' > "$path/memory.max"
+done
 repo_init() {
   git init -q -b main "$1"
   printf 'fixture\n' > "$1/README.md"
