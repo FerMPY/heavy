@@ -18,6 +18,7 @@ check 'command is valid JSON and preserved exactly' jq -se --arg cmd "bash -c $s
 export HEAVY_LOG_COMMANDS=false
 check 'command status propagated' expect_rc 23 "$heavy" bash -c 'exit 23'
 check 'nonzero status logged' jq -se 'last.rc == 23' "$log"
+stderr_checks
 # Two unrelated projects must still serialize through the same machine lock.
 (cd "$TEST_TMP/one"; "$heavy" bash -c 'touch "$1"; timeout 20 bash -c '\''until test -f "$1"; do sleep .02; done'\'' _ "$3"; touch "$2"' _ "$TEST_TMP/started" "$TEST_TMP/ended" "$TEST_TMP/first.release") > "$TEST_TMP/first.out" 2> "$TEST_TMP/first.err" &
 first=$!
@@ -205,7 +206,7 @@ check 'numeric logging exact command' jq -se --arg cmd "bash -c $secret" 'last.c
 check 'double dash command' expect_rc 0 "$heavy" -- "$TEST_SANDBOX/bin/true"
 check 'double dash prog basename' jq -se 'last.prog == "true"' "$XDG_STATE_HOME/heavy/heavy-runs.jsonl"
 check 'double dash requires command' expect_rc 64 "$heavy" --
-check 'version exact' bash -c 'test "$("$1" --version)" = "heavy 0.2.0"' _ "$heavy"
+check 'version exact' bash -c 'test "$("$1" --version)" = "heavy 0.2.1"' _ "$heavy"
 check 'help exits zero' expect_rc 0 "$heavy" --help
 for setting in CONFIG STATE_DIR LOCK RUNLOG MEM_MAX MIN_AVAIL_MB RESERVE_MB WAIT_MAX_S LOG_COMMANDS SKIP_SYSTEMD MAX_RUNS CGROUP_ROOT; do
   check "help lists HEAVY_$setting" grep -Fq "HEAVY_$setting" "$TEST_TMP/out"
@@ -336,7 +337,7 @@ readme_commands() {
     test -L "$HOME/.local/bin/heavy"
     test "$(realpath "$HOME/.local/bin/heavy")" = "$PWD/heavy"
     export PATH="$HOME/.local/bin:$PATH"
-    test "$(heavy --version)" = "heavy 0.2.0"
+    test "$(heavy --version)" = "heavy 0.2.1"
     mkdir -p "$HOME/.local/bin"
     ln -sf "$PWD/heavy" "$HOME/.local/bin/heavy"
     heavy npm test

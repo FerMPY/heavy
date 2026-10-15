@@ -3,7 +3,7 @@ set -euo pipefail
 source "$(dirname "$(realpath -- "$0")")/lib.sh" parallel
 heavy=$TEST_ROOT/heavy
 if [ -z "${PARALLEL_CASE:-}" ]; then
-  cases=${PARALLEL_CASES:-'1 2 3 4 4b 5a 5b 5c 5d 5e 6a 6b 7a 7b 7c 7d 7e 7f 7g 7h 7i 7j 7k 7l 7m 7n 7o 8a 8b 8c 9a 9b 9c 9d 9e 9f 10 11a 11b 11c 11d 12a 12b 12c 13a 13b 13c 14 14b 14c 14d 15 16 16b 16c 17 17b 18 18b'}
+  cases=${PARALLEL_CASES:-'1 2 3 4 4b 5a 5b 5c 5d 5e 6a 6b 7a 7b 7c 7d 7e 7f 7g 7h 7i 7j 7k 7l 7m 7n 7o 8a 8b 8c 9a 9b 9c 9d 9e 9f 10 11a 11b 11c 11d 12a 12b 12c 13a 13b 13c 14 14b 14c 14d 15 16 16b 16c 17 17b 18 18b 19'}
   for case_id in $cases; do
     number=${case_id%%[[:alpha:]]*}; variant=${case_id#"$number"}
     check "P$number ${variant:+$variant }$(case "$case_id" in
@@ -11,7 +11,7 @@ if [ -z "${PARALLEL_CASE:-}" ]; then
       5*) echo exclusive-and-version-interop;; 6*) echo count-limits;; 7*) echo dead-owners-and-scopes;;
       8*) echo leave-queue;; 9*) echo mutex;; 10) echo descriptor-closure;; 11*) echo holder;;
       12*) echo corrupt-entry;; 13*) echo exclusive-modes;; 14*) echo nested-passthrough;;
-      15) echo stress-overlap;; 16*) echo serialized-log-appends;; 17*) echo settings;; 18*) echo run-log;; esac)" \
+      15) echo stress-overlap;; 16*) echo serialized-log-appends;; 17*) echo settings;; 18*) echo run-log;; 19) echo stderr-regressions;; esac)" \
       env PARALLEL_CASE="$case_id" bash "$0"
   done
   exit
@@ -37,6 +37,8 @@ mem 240
 cat > "$TEST_TMP/bin/systemd-run" <<'STUB'
 #!/usr/bin/env bash
 set -u
+# Bash can open this script on closed fd 2; model systemd-run's forwarding.
+if [ "$0" -ef /dev/stderr ]; then exec 2>&-; fi
 for fd in 7 8 9; do [ ! -e /proc/$$/fd/$fd ] || { touch "$FD_LEAK"; exit 90; }; done
 printf '%s\n' "$*" >> "$SYSTEMD_CALLS"
 while [ "$1" != -- ]; do
@@ -825,6 +827,10 @@ STUB
   test ! -e "$HEAVY_LOCK.holder"; empty_ledger
   touch "$TEST_TMP/linger.release"
   await test ! -d "$TEST_APP_CG/$unit.scope"
+  ;;
+19)
+  stderr_checks
+  test "$TEST_FAIL" = 0
   ;;
 *) echo "unknown parallel case $PARALLEL_CASE" >&2; exit 1;;
 esac

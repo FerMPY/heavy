@@ -3,7 +3,7 @@
 Several agents or builds sharing a Linux machine can exhaust its memory together.
 `heavy` runs their commands side by side when memory allows, waits for room, and
 uses a systemd user scope to cap memory. It records a small JSON line after each run.
-Version 0.2.0 is a single Bash file you can copy or vendor independently.
+Version 0.2.1 is a single Bash file you can copy or vendor independently.
 
 ## Requirements
 
@@ -291,6 +291,12 @@ Never delete the ledger by hand while runs are active:
 doing so loses their reservations and can admit too many runs. A wrapper killed
 between launching a scope and its directory appearing can also lose its reservation.
 The scope probe is not refreshed during a long admission wait.
+
+## Changes in 0.2.1
+
+1. A run log on stderr works again, as in 0.1, and now also when stderr is a socket.
+2. A closed stderr no longer stops the command. Heavy's messages are dropped;
+   the command still sees a closed stderr.
 
 ## Changes in 0.2
 

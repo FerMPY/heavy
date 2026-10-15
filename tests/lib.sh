@@ -62,3 +62,101 @@ repo_init() {
   git -C "$1" add README.md
   git -C "$1" commit -qm initial
 }
+
+# Run against $heavy with the calling suite's uncapped or capped fixture.
+stderr_checks() {
+  local path label log_keys='["ts","cwd","prog","rc","secs","peak_mb","avail_mb_at_start","cap","effective_cap_mb","wait_secs","runs_at_start","held_mb_at_start"]'
+  stderr_runlog() {
+    local path=$1 transport=$2 rc=0
+    if [ "$transport" = pipe ]; then
+      HEAVY_RUNLOG="$path" "$heavy" bash -c 'exit 23' 2>&1 | cat > "$TEST_TMP/stderr-log" || rc=$?
+    elif [ "$transport" = socket ]; then
+      HEAVY_RUNLOG="$path" python3 -I - "$heavy" "$TEST_TMP/stderr-log" <<'PY' || rc=$?
+import socket
+import subprocess
+import sys
+
+reader, writer = socket.socketpair()
+with reader, writer:
+    reader.settimeout(20)
+    process = subprocess.Popen([sys.argv[1], "bash", "-c", "exit 23"], stderr=writer)
+    writer.close()
+    with open(sys.argv[2], "wb") as log:
+        for data in iter(lambda: reader.recv(65536), b""):
+            log.write(data)
+sys.exit(process.wait(timeout=20))
+PY
+    else
+      HEAVY_RUNLOG="$path" "$heavy" bash -c 'exit 23' 2> "$TEST_TMP/stderr-log" || rc=$?
+    fi
+    [ "$rc" = 23 ] || return 1
+    ! grep -Fq 'could not write run log' "$TEST_TMP/stderr-log" || return 1
+    ! grep -Fq 'No such device' "$TEST_TMP/stderr-log" || return 1
+    awk 'END {print}' "$TEST_TMP/stderr-log" | jq -e --argjson keys "$log_keys" \
+      'type == "object" and keys == ($keys|sort) and .rc == 23' || return 1
+  }
+  stderr_unlock() {
+    local rc=0 locked=0
+    exec 5>>"$TEST_TMP/stderr-held"
+    HEAVY_RUNLOG=/dev/stderr "$heavy" bash -c 'exit 23' 2>&5 5>&- || rc=$?
+    flock -n "$TEST_TMP/stderr-held" true 5>&- || locked=1
+    exec 5>&-
+    [ "$rc" = 23 ] && [ "$locked" = 0 ]
+  }
+  closed_stderr_run() {
+    local mode=$1 rc=0 record=$TEST_TMP/closed-$1.jsonl marker=$TEST_TMP/closed-$1.marker seen=$TEST_TMP/closed-$1.fd
+    local command='touch "$1"; if [ -e /dev/fd/2 ]; then echo open; else echo closed; fi > "$2"; for fd in 6 7 8 9; do [ ! -e /dev/fd/$fd ] || exit 90; done; exit 23'
+    if [ "$mode" = nested ]; then
+      HEAVY_RUNLOG="$record" "$heavy" bash -c '"$1" bash -c "$2" _ "$3" "$4" 2>&-' \
+        _ "$heavy" "$command" "$marker" "$seen" > "$TEST_TMP/closed.out" 2> "$TEST_TMP/closed.err" || rc=$?
+    elif [ "$mode" = readonly ]; then
+      HEAVY_RUNLOG="$record" "$heavy" bash -c "$command" _ "$marker" "$seen" 2</dev/null || rc=$?
+    else
+      HEAVY_RUNLOG="$record" "$heavy" bash -c "$command" _ "$marker" "$seen" 2>&- || rc=$?
+    fi
+    [ "$rc" = 23 ] && [ -f "$marker" ] || return 1
+    grep -qx closed "$seen" || return 1
+    jq -se --argjson keys "$log_keys" \
+      'length == 1 and last.rc == 23 and (last|keys) == ($keys|sort)' "$record" || return 1
+  }
+  closed_stderr_timeout() {
+    local rc=0
+    # flock's child is a distinct process holding this fresh open during the wait.
+    flock -x "$TEST_TMP/closed-timeout.lock" bash -c \
+      'HEAVY_LOCK="$1" HEAVY_WAIT_MAX_S=0 "$2" touch "$3" 2>&-; exit "$?"' \
+      _ "$TEST_TMP/closed-timeout.lock" "$heavy" "$TEST_TMP/closed-timeout.marker" || rc=$?
+    [ "$rc" = 75 ] && [ ! -e "$TEST_TMP/closed-timeout.marker" ]
+  }
+  regular_runlog() {
+    local rc=0 record=$TEST_TMP/regular.jsonl
+    # An existing record also verifies that the next run appends rather than truncates.
+    printf '{"fixture":true}\n' > "$record"
+    HEAVY_RUNLOG="$record" "$heavy" bash -c 'exit 23' 2> "$TEST_TMP/regular.err" || rc=$?
+    [ "$rc" = 23 ] || return 1
+    ! grep -Fq 'could not write run log' "$TEST_TMP/regular.err" || return 1
+    jq -se --argjson keys "$log_keys" \
+      'length == 2 and first == {fixture:true} and last.rc == 23 and (last|keys) == ($keys|sort)' "$record" || return 1
+  }
+  unopenable_runlog() {
+    local rc=0
+    mkdir -p "$TEST_TMP/stderr-log-directory"
+    HEAVY_RUNLOG="$TEST_TMP/stderr-log-directory" "$heavy" bash -c 'exit 23' 2> "$TEST_TMP/unopenable.err" || rc=$?
+    [ "$rc" = 23 ] || return 1
+    grep -Fq 'heavy: warning: could not write run log' "$TEST_TMP/unopenable.err" || return 1
+    ! grep -Fq 'Is a directory' "$TEST_TMP/unopenable.err"
+  }
+  ln -s /dev/stderr "$TEST_TMP/stderr-alias"
+  for path in /dev/stderr /dev/fd/2 /proc/self/fd/2 "$TEST_TMP/stderr-alias"; do
+    label=$path; [ "$path" != "$TEST_TMP/stderr-alias" ] || label=symlink
+    check "stderr A $label to file has exact JSON and status without warning" stderr_runlog "$path" file
+  done
+  check 'stderr A /dev/stderr to pipe has exact JSON and status without warning' stderr_runlog /dev/stderr pipe
+  check 'stderr A /dev/stderr to socket has exact JSON and status without warning' stderr_runlog /dev/stderr socket
+  check 'stderr B log lock released while caller keeps stderr open' stderr_unlock
+  check 'stderr C closed fd 2 preserves command execution status and log' closed_stderr_run direct
+  check 'stderr C nested pass-through preserves closed fd 2 and status' closed_stderr_run nested
+  check 'stderr C read-only fd 2 preserves command execution status and log' closed_stderr_run readonly
+  check 'stderr D closed fd 2 lock timeout returns 75' closed_stderr_timeout
+  check 'stderr E regular log appends exact JSON without warning' regular_runlog
+  check 'stderr F unopenable log warns without bash diagnostic and preserves status' unopenable_runlog
+}

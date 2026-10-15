@@ -3,9 +3,22 @@
 # Children never inherit the lock. Command text is private unless explicitly enabled.
 set -euo pipefail
 exec 7>&- 8>&- 9>&-
+# Bash can open the script read-only on a closed fd 2; unwritable fd 2 counts as closed.
+stderr_closed=0
+if [ -d /proc/$$/fdinfo ]; then
+  stderr_closed=1
+  if [ -r /proc/$$/fdinfo/2 ]; then
+    while IFS=$': \t' read -r key value; do
+      if [ "$key" = flags ] && [[ "$value" =~ ^[01234567]+$ ]]; then
+        case $(( 8#$value & 3 )) in 1|2) stderr_closed=0 ;; esac
+      fi
+    done < /proc/$$/fdinfo/2
+  fi
+fi
+[ "$stderr_closed" = 0 ] || exec 2>/dev/null
 [ $# -gt 0 ] || { echo 'usage: heavy <command...>' >&2; exit 64; }
 case "$1" in
-  --version) echo 'heavy 0.2.0'; exit 0 ;;
+  --version) echo 'heavy 0.2.1'; exit 0 ;;
   --help|-h) help=1 ;;
   --) shift; [ $# -gt 0 ] || { echo 'usage: heavy <command...>' >&2; exit 64; }; help=0 ;;
   *) help=0 ;;
@@ -180,6 +193,9 @@ avail_mb() {
 avail_mb >/dev/null || { echo "heavy: invalid MemAvailable in $meminfo (HEAVY_MEMINFO)" >&2; exit 64; }
 # All helpers and commands drop coordination descriptors, including sampler children.
 ext() { "$@" 7>&- 8>&- 9>&-; }
+run_command() {
+  if [ "$stderr_closed" = 1 ]; then ext "$@" 2>&-; else ext "$@"; fi
+}
 MAX_RUNS=${values[max_runs]}
 CGROOT=${HEAVY_CGROUP_ROOT:-/sys/fs/cgroup}
 if ! resolved_lock=$(ext realpath -m -- "$LOCK" 2>/dev/null && printf '.'); then
@@ -336,7 +352,7 @@ if [[ "${HEAVY_RUN:-}" = "$LEDGER/"*.run && "${HEAVY_RUN#"$LEDGER/"}" != */* ]];
       mutex_open=0
       echo 'heavy: already inside a heavy run on this lock; running the command directly' >&2
       set +e
-      ext "$@"
+      run_command "$@"
       exit "$?"
     fi
   fi
@@ -482,9 +498,9 @@ export HEAVY_RUN=$entry
 command_started=1
 set +e
 if [ "$cap" = none ]; then
-  ext "$@"
+  run_command "$@"
 else
-  ext systemd-run --user --scope --quiet --unit="$unit" -p MemoryMax="${cap_mb}M" -p MemorySwapMax=0 -- "$@"
+  run_command systemd-run --user --scope --quiet --unit="$unit" -p MemoryMax="${cap_mb}M" -p MemorySwapMax=0 -- "$@"
 fi
 rc=$?
 end=$(ext date +%s)
@@ -510,9 +526,15 @@ log_line=$(ext jq -nc --arg ts "$(ext date -u +%FT%TZ)" --arg cwd "$PWD" --arg p
     wait_secs:$wait_secs,runs_at_start:$runs,held_mb_at_start:$held} +
    (if $ARGS.named | has("cmd") then {cmd:$ARGS.named.cmd} else {} end)' 2>/dev/null)
 log_ok=0
-if [ -n "$log_line" ] && { exec 6>>"$RUNLOG"; } 2>/dev/null; then
+if [ -n "$log_line" ] && {
+  # Duplicate stderr directly so sockets work too.
+  if [ "$RUNLOG" -ef /dev/stderr ]; then exec 6>&2
+  else { exec 6>>"$RUNLOG"; } 2>/dev/null; fi
+}; then
   if flock -w 10 6; then
     printf '%s\n' "$log_line" >&6 && log_ok=1
+    # The duplicate shares stderr's open file description, so closing it cannot unlock.
+    flock -u 6
   fi
   exec 6>&-
 fi
