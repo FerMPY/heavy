@@ -932,16 +932,29 @@ sample_metrics() {
   return 0
 }
 sample_metrics
-( while sleep 1; do sample_metrics; done ) 7>&- 8>&- 9>&- &
+# $$ stays the wrapper PID in a Bash subshell. Stop even after SIGKILL.
+( while sleep 1 && kill -0 "$$" 2>/dev/null; do sample_metrics; done ) 7>&- 8>&- 9>&- >/dev/null 2>&1 &
 sampler=$!
 tree_json=null
 if [ -n "$common" ]; then
   tree=$( {
-    ext git rev-parse --verify HEAD && ext git diff --no-ext-diff --binary HEAD -- &&
-    ext git ls-files --others --exclude-standard -z | while IFS= read -r -d '' file; do
-      printf '%s\0' "$file"
-      ext stat -c '%s %y' -- "$file" || exit 1
-    done
+    exec 7>&- 8>&- 9>&-
+    # Include the entire worktree even when invoked from a subdirectory.
+    root=$(git rev-parse --show-toplevel && printf '.') || exit 1
+    cd -- "${root%$'\n.'}" || exit 1
+    export LC_ALL=C TZ=UTC
+    git rev-parse --verify HEAD && git diff --no-ext-diff --no-textconv --binary HEAD -- &&
+    git ls-files --others --exclude-standard -z | {
+      files=()
+      while IFS= read -r -d '' file; do
+        files+=("./$file")
+        if [ "${#files[@]}" -eq 128 ]; then
+          stat --printf='%n\0%s %y\0' -- "${files[@]}" || exit 1
+          files=()
+        fi
+      done
+      [ "${#files[@]}" = 0 ] || stat --printf='%n\0%s %y\0' -- "${files[@]}"
+    }
   } 2>/dev/null | ext git hash-object --stdin) && tree_json=\"${tree:0:12}\"
 fi
 export HEAVY_NOTE_FILE=$peak_file.note
@@ -973,8 +986,11 @@ if [ "$rc" = 137 ] && [ "$cap" != none ]; then
 fi
 minimum=$avail_start temperature=null throttled=null
 read -r minimum temperature throttled 2>/dev/null < "$peak_file.metrics" || true
-note=$(ext jq -cs 'select(length==1 and (.[0]|type)=="object") | .[0]' "$HEAVY_NOTE_FILE" 2>/dev/null) || note=
-note=${note:-null}
+# A command may leave a pipe or a broken link. Never wait for a note writer.
+note_file=/dev/null
+if [ -f "$HEAVY_NOTE_FILE" ] && [ ! -L "$HEAVY_NOTE_FILE" ] && [ -r "$HEAVY_NOTE_FILE" ]; then
+  note_file=$HEAVY_NOTE_FILE
+fi
 cmd_args=()
 [ "$log_commands" != true ] || cmd_args=(--arg cmd "$*")
 log_line=$(ext jq -nc --arg ts "$(ext date -u +%FT%TZ)" --arg cwd "$PWD" --arg prog "$prog" --argjson rc "$rc" \
@@ -982,13 +998,13 @@ log_line=$(ext jq -nc --arg ts "$(ext date -u +%FT%TZ)" --arg cwd "$PWD" --arg p
   --arg cap "$cap" --argjson cap_mb "$cap_mb" --argjson wait_secs "$wait_secs" --argjson runs "$runs_at_start" \
   --argjson held "$held_mb_at_start" --arg kind "$kind" --arg repo "$repo" --argjson reserve "$run_reserve" \
   --argjson passed "$passed" --argjson minimum "$minimum" --argjson temperature "$temperature" \
-  --argjson throttled "$throttled" --argjson tree "$tree_json" --argjson note "$note" ${cmd_args[@]+"${cmd_args[@]}"} \
+  --argjson throttled "$throttled" --argjson tree "$tree_json" --rawfile note "$note_file" ${cmd_args[@]+"${cmd_args[@]}"} \
   '{ts:$ts,cwd:$cwd,prog:$prog,rc:$rc,secs:$secs,peak_mb:$peak,avail_mb_at_start:$avail,cap:$cap,effective_cap_mb:$cap_mb,
     wait_secs:$wait_secs,runs_at_start:$runs,held_mb_at_start:$held,
     kind:$kind,repo:$repo,reserve_mb:$reserve,passed:$passed,min_avail_mb:$minimum,
     max_temp_c:(if $temperature==null then null else $temperature/1000 end),
     throttled_ms:$throttled,tree:$tree} +
-   (if $note==null then {} else {note:$note} end) +
+   ((try ($note|fromjson|objects|{note:.}) catch {}) // {}) +
    (if $ARGS.named | has("cmd") then {cmd:$ARGS.named.cmd} else {} end)' 2>/dev/null)
 log_ok=0
 if [ -n "$log_line" ] && {

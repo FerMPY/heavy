@@ -390,6 +390,18 @@ while True: time.sleep(.1)
             r=self.run_heavy('bash','-c','printf "%s" "$1" > "$HEAVY_NOTE_FILE"; exit 23','_',note)
             self.assertEqual(r.returncode,23,r.stderr); self.assertNotIn('note',self.logs()[-1])
 
+    def test_note_pipe_does_not_block_and_large_object_survives(self):
+        r=self.run_heavy('bash','-c','mkfifo "$HEAVY_NOTE_FILE"; exit 23')
+        self.assertEqual(r.returncode,23,r.stderr)
+        self.assertNotIn('note',self.logs()[-1])
+        r=self.run_heavy('python3','-c',
+            """import os,json
+with open(os.environ['HEAVY_NOTE_FILE'],'w') as f:
+    json.dump({'large':'v'*150000},f)
+""")
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(len(self.logs()[-1]['note']['large']),150000)
+
     def test_tree_fingerprint_and_common_repo_for_worktrees(self):
         repo=self.p/'project'; repo.mkdir()
         def git(*args): return subprocess.check_output(['git','-C',str(repo),*args],env=self.env,stderr=subprocess.DEVNULL)
@@ -399,7 +411,11 @@ while True: time.sleep(.1)
         first=run(); self.assertRegex(first['tree'],r'^[a-f0-9]{12}$')
         self.assertEqual(first['repo'],'project'); self.assertEqual(run()['tree'],first['tree'])
         (repo/'tracked').write_text('changed\n'); changed=run()['tree']; self.assertNotEqual(changed,first['tree'])
+        subdir=repo/'subdir'
+        subdir.mkdir()
+        self.assertEqual(run(subdir)['tree'],changed)
         (repo/'untracked').write_text('new'); untracked=run()['tree']; self.assertNotEqual(untracked,changed)
+        self.assertEqual(run(subdir)['tree'],untracked)
         os.utime(repo/'untracked',ns=(1000000000,2000000000)); self.assertNotEqual(run()['tree'],untracked)
         git('worktree','add','-q','-b','branch',str(self.p/'worktree'))
         self.assertEqual(run(self.p/'worktree')['repo'],'project')
