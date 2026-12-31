@@ -17,7 +17,25 @@ if [ -d /proc/$$/fdinfo ]; then
 fi
 [ "$stderr_closed" = 0 ] || exec 2>/dev/null
 [ $# -gt 0 ] || { echo 'usage: heavy <command...>' >&2; exit 64; }
+report_mode='' json_output=0 summary_days=7
 case "$1" in
+  --status|--summary)
+    report_mode=${1#--}; shift
+    days_seen=0
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --json) [ "$json_output" = 0 ] || { echo 'heavy: repeated --json' >&2; exit 64; }; json_output=1 ;;
+        *)
+          if [ "$report_mode" != summary ] || [ "$days_seen" = 1 ] || [[ ! "$1" =~ ^(0|[123456789][0123456789]{0,5})$ ]]; then
+            echo 'usage: heavy --status [--json] | --summary [days] [--json]' >&2; exit 64
+          fi
+          summary_days=$1 days_seen=1
+          ;;
+      esac
+      shift
+    done
+    help=0
+    ;;
   --version) echo 'heavy 0.3.0'; exit 0 ;;
   --help|-h) help=1 ;;
   --) shift; [ $# -gt 0 ] || { echo 'usage: heavy <command...>' >&2; exit 64; }; help=0 ;;
@@ -53,6 +71,8 @@ if [ "$help" = 1 ]; then
 usage: heavy <command...>
        heavy -- <command...>
        heavy --help | -h | --version
+       heavy --status [--json]
+       heavy --summary [days] [--json]
 
 Settings: non-empty environment, then config key, then default.
 Config: key = value; only ~/ expands in paths. Bare mem_max numbers are bytes.
@@ -71,8 +91,39 @@ HEAVY_CGROUP_ROOT     —                /sys/fs/cgroup (test hook)
 HEAVY_SKIP_SYSTEMD    —                0
 HEAVY_MEMINFO         —                /proc/meminfo (test hook)
 
+HEAVY_ADMISSION       admission        full (learned is opt-in)
+HEAVY_RUN_RESERVE_MB  —                learned history estimate (one run)
+HEAVY_MARGIN_MB       margin_mb        4096
+HEAVY_TOTAL_MAX       total_max        MemTotal minus margin_mb (IEC size)
+HEAVY_SLICE           slice            heavy.slice
+HEAVY_PASS_MAX_MB     pass_max_mb      0 (passing off)
+HEAVY_PASS_WAIT_S     pass_wait_s      300
+HEAVY_POLICY          policy           none
+HEAVY_SWAP_MAX        swap_max         0 (IEC size)
+HEAVY_MAX_LOAD        max_load         0 (off)
+HEAVY_REAP_ON_SIGNAL  reap_on_signal   false
+HEAVY_NOTE_FILE       —                exported private JSON note path
+HEAVY_LOADAVG         —                /proc/loadavg (test hook)
+HEAVY_SYSFS_ROOT      —                /sys (sensor test hook)
+
+Learned: p80 of the last 60 matching repo/kind peaks (runs >=2 s), plus 10%,
+clamped to 2048 MB..mem_max; fewer than 5 samples uses min(8192, mem_max).
+Beside peers, unused reservations plus this reserve must leave margin_mb free;
+alone, min_avail_mb suffices. Caps stay mem_max in a runtime-limited user slice.
+A failed slice limit falls back to full admission. Keys never overlap; key-only
+waiters do not block the queue. Small fitting runs may pass a memory-blocked head
+for pass_wait_s after its first memory shortage, unless the head now fits.
+
+Policy: absolute executable, called once in cwd with command arguments, no locks.
+Output NUL-terminated kind=, repo=, reserve_mb=, mem_max=, key= (repeatable),
+alone=1, arg= (repeatable, replaces the command). Exit 65 refuses; other failures
+or invalid records exit 64. Stderr is always forwarded. Nested calls receive
+  HEAVY_NESTED=1 and apply only argument replacements and refusal.
+Status and summary require jq and emit version:1 JSON with --json. Summary defaults
+to 7 days; 0 means all history. See README for both schemas and a neutral policy.
+
 Exit: command status; 75 when a wait times out or no RAM is left after the reserve;
-64 for usage or invalid settings. Without a user bus, runs uncapped and alone.
+64 for usage, invalid settings or policy failure; 65 for policy refusal. Without a user bus, runs uncapped and alone.
 HELP
   exit 0
 fi
@@ -202,16 +253,17 @@ else
   slice_bytes=$(numfmt --from=iec -- "${values[total_max]}" 2>/dev/null) || invalid total_max 'cannot convert size'
   [ "${#slice_bytes}" -le 18 ] || invalid total_max 'size is too large'
   slice_mb=$((slice_bytes / 1048576))
+  [ "$slice_mb" -gt 0 ] || invalid total_max 'slice limit must be at least 1 MB'
 fi
 if [ "${values[admission]}" = learned ]; then
   command -v jq >/dev/null || { echo 'heavy: learned admission requires jq' >&2; exit 64; }
   [ "$slice_mb" -gt 0 ] || invalid total_max 'slice limit must be at least 1 MB; lower margin_mb'
 fi
-LOCK=${values[lock]}; RUNLOG=${values[runlog]}; MEM_MAX=${values[mem_max]}
+LOCK=${values[lock]}; RUNLOG=${values[runlog]}
 MIN_AVAIL_MB=${values[min_avail_mb]}; RESERVE_MB=${values[reserve_mb]}; WAIT_MAX_S=${values[wait_max_s]}
 [ "$MIN_AVAIL_MB" -lt "$total_mb" ] || invalid min_avail_mb "must be below MemTotal ($total_mb MB) and can never be met"
 HOLDER=$LOCK.holder
-prog=$(basename -- "$1")
+prog=$(basename -- "${1:-heavy}")
 export NODE_OPTIONS="${NODE_OPTIONS---max-old-space-size=8192}"
 mkdir -p "$state" "$(dirname "$LOCK")" || { echo 'heavy: cannot create state or lock directory' >&2; exit 64; }
 # Log failures must never replace a completed command's status.
@@ -228,6 +280,43 @@ ext() { "$@" 7>&- 8>&- 9>&-; }
 run_command() {
   if [ "$stderr_closed" = 1 ]; then ext "$@" 2>&-; else ext "$@"; fi
 }
+if [ -n "$report_mode" ]; then
+  command -v jq >/dev/null || { echo 'heavy: status and summary require jq' >&2; exit 64; }
+fi
+if [ "$report_mode" = summary ]; then
+  history_file=/dev/null
+  [ ! -f "$RUNLOG" ] || [ ! -r "$RUNLOG" ] || history_file=$RUNLOG
+  report=$(ext jq -Rn --argjson days "$summary_days" --argjson now "$(ext date +%s)" '
+    def p($q): if length==0 then null else sort | .[((length*$q|ceil)-1)] end;
+    def numbers: map(select(type=="number"));
+    [inputs | fromjson? | objects
+     | select((.secs|type)=="number" and .secs>=0 and (.rc|type)=="number")
+     | . + {epoch:(try (.ts|fromdateiso8601) catch null)}
+     | select(.epoch!=null and ($days==0 or .epoch >= $now-$days*86400))
+     | . + {kind:(if (.kind|type)=="string" then .kind else "other" end),
+            wait:([.wait_secs,.wait_s,.waited_s]|map(select(type=="number" and .>=0))|first // 0)}] as $rows
+    | {version:1,days:$days,
+       kinds:($rows|group_by(.kind)|map({kind:.[0].kind,runs:length,
+         wait_s:{p50:(map(.wait)|p(0.5)),p95:(map(.wait)|p(0.95)),total:(map(.wait)|add)},
+         duration_s:{p50:(map(.secs)|p(0.5))},peak_mb:{p95:(map(.peak_mb)|numbers|p(0.95))},
+         over_reserve:(map(select((.peak_mb|type)=="number" and (.reserve_mb|type)=="number" and .peak_mb>.reserve_mb))|length),
+         rc137:(map(select(.rc==137))|length)})),
+       heat:{max_temp_c:($rows|map(.max_temp_c)|numbers|max),
+             throttled_ms:($rows|map(.throttled_ms)|numbers|if length==0 then null else add end)},
+       repeats:($rows|map(select(.rc==0 and (.tree|type)=="string" and (.repo|type)=="string"))
+         | group_by([.repo,.kind,.tree])|map(select(length>1)|{repo:.[0].repo,kind:.[0].kind,tree:.[0].tree,successful_runs:length,repeats:(length-1)}))}
+  ' < "$history_file") || { echo 'heavy: cannot read run history' >&2; exit 64; }
+  if [ "$json_output" = 1 ]; then printf '%s\n' "$report"
+  else
+    printf '%s\n' "$report" | ext jq -r '
+      "kind\truns\twait p50/p95/total (s)\tduration p50 (s)\tpeak p95 (MB)\tover reserve\trc 137",
+      (.kinds[]|[.kind,.runs,"\(.wait_s.p50)/\(.wait_s.p95)/\(.wait_s.total)",.duration_s.p50,(.peak_mb.p95 // "unknown"),.over_reserve,.rc137]|@tsv),
+      "heat: max \(.heat.max_temp_c // "unknown") C, throttled \(.heat.throttled_ms // "unknown") ms",
+      (.repeats[]|"repeat: \(.repo) \(.kind) \(.tree): \(.repeats) after a successful run")'
+  fi
+  exit 0
+fi
+
 # Classify words, never execute or expand command text.
 kind=other
 for word in "$@"; do
@@ -248,7 +337,7 @@ admission=${values[admission]}
 run_reserve=$((max_bytes / 1048576))
 
 command_args=("$@")
-keys=() policy_reserve= policy_alone=0 policy_file=
+keys=() policy_reserve='' policy_alone=0 policy_file=''
 policy_error() { echo "heavy: invalid policy output: $*" >&2; exit 64; }
 run_policy() {
   [ -n "${values[policy]}" ] || return 0
@@ -256,7 +345,7 @@ run_policy() {
   local nested=$1 status record value bytes encoded
   local -a args=()
   policy_file=$(ext mktemp "$state/heavy-policy.XXXXXX") || exit 64
-  if HEAVY_NESTED=$nested run_command "${values[policy]}" "${command_args[@]}" > "$policy_file"; then status=0; else status=$?; fi
+  if HEAVY_NESTED=$nested run_command "${values[policy]}" ${command_args[@]+"${command_args[@]}"} > "$policy_file"; then status=0; else status=$?; fi
   case "$status" in
     0) ;;
     65) exit 65 ;;
@@ -282,7 +371,7 @@ run_policy() {
         [[ "$value" =~ ^[123456789][0123456789]*[KMGTP]?$ ]] || policy_error 'mem_max must be a positive IEC size (bare numbers are bytes)'
         bytes=$(ext numfmt --from=iec -- "$value" 2>/dev/null) || policy_error 'cannot convert mem_max'
         [ "${#bytes}" -le 18 ] && [ "$bytes" -ge 1048576 ] || policy_error 'mem_max must be at least 1 MB and at most 18 decimal bytes'
-        if [ "$nested" = 0 ]; then max_bytes=$bytes; MEM_MAX=$value; fi
+        if [ "$nested" = 0 ]; then max_bytes=$bytes; fi
         ;;
       key)
         [ -n "$value" ] || policy_error 'empty key'
@@ -303,7 +392,7 @@ run_policy() {
   ext rm -f -- "$policy_file"; policy_file=
   if [ "${#args[@]}" -gt 0 ]; then
     [ -n "${args[0]}" ] || policy_error 'empty command'
-    command_args=("${args[@]}")
+    command_args=(${args[@]+"${args[@]}"})
   fi
 }
 
@@ -370,7 +459,7 @@ write_entry() {
     "$admission" "$run_reserve" "$entry_slice" "$arrival" "$pass_since" "$wait_reason" "$((max_bytes / 1048576))" \
     "$MIN_AVAIL_MB" "${values[margin_mb]}" "$RESERVE_MB" "${values[pass_max_mb]}" "${values[pass_wait_s]}" "${values[max_load]}" "$info" >> "$entry"
   local key
-  for key in "${keys[@]}"; do printf 'heavy-key %s\n' "$key" >> "$entry"; done
+  for key in ${keys[@]+"${keys[@]}"}; do printf 'heavy-key %s\n' "$key" >> "$entry"; done
   printf '%s\n' "$holder_line" >> "$entry"
 }
 slice_path() {
@@ -524,6 +613,39 @@ take_mutex() {
   echo "heavy: the run ledger is busy ($LEDGER)" >&2
   exit 75
 }
+if [ "$report_mode" = status ]; then
+  take_mutex
+  sweep
+  now=$(ext date +%s)
+  rows=
+  for path in "$LEDGER"/*.run; do
+    if parse_entry "$path"; then
+      age=null; [ "$e_arrival" = 0 ] || age=$((now > e_arrival ? now-e_arrival : 0))
+      orphan=false; [ -z "${orphaned[$path]:-}" ] || orphan=true
+      row=$(ext jq -nc --argjson ticket "$e_ticket" --argjson pid "$e_pid" --arg state "$e_state" \
+        --arg admission "$e_admission" --argjson reserve "$e_reserve" --argjson age "$age" \
+        --arg unit "$e_unit" --argjson orphan "$orphan" --arg reason "$e_reason" --arg info "$e_info" '
+        (try ($info|fromjson|if type=="object" then . else {} end) catch {}) as $info |
+        {ticket:$ticket,pid:$pid,state:$state,repo:($info.repo // null),kind:($info.kind // null),
+         admission:$admission,reserve_mb:$reserve,age_s:$age,unit:(if $unit=="none" then null else $unit+".scope" end),
+         orphan:$orphan,reason:(if $state=="running" then null else $reason end)}')
+    else
+      row='{"ticket":null,"pid":null,"state":"running","repo":null,"kind":null,"admission":"exclusive","reserve_mb":null,"age_s":null,"unit":null,"orphan":false,"reason":"corrupt"}'
+    fi
+    rows+="$row"$'\n'
+  done
+  flock -u 8
+  report=$(printf '%s' "$rows" | ext jq -s '{version:1,running:(map(select(.state=="running"))|sort_by(.ticket)),waiting:(map(select(.state=="waiting"))|sort_by(.ticket))}')
+  if [ "$json_output" = 1 ]; then printf '%s\n' "$report"
+  else
+    printf '%s\n' "$report" | ext jq -r '
+      if ((.running|length)+(.waiting|length))==0 then "No running or waiting runs."
+      else "state\tpid\trepo\tkind\treserve (MB)\tage (s)\twhy", ((.running+.waiting)[]|
+        [.state,(.pid // "unknown"),(.repo // "unknown"),(.kind // "unknown"),(.reserve_mb // "unknown"),(.age_s // "unknown"),(.reason // (if .orphan then "orphan" else "running" end))]|@tsv) end'
+  fi
+  exit 0
+fi
+
 # Check nesting before probing or joining; mutex contention uses the wait budget.
 take_mutex
 if [[ "${HEAVY_RUN:-}" = "$LEDGER/"*.run && "${HEAVY_RUN#"$LEDGER/"}" != */* ]]; then
@@ -538,7 +660,7 @@ if [[ "${HEAVY_RUN:-}" = "$LEDGER/"*.run && "${HEAVY_RUN#"$LEDGER/"}" != */* ]];
       exec 7>&- 8>&- 9>&-
       mutex_open=0
       run_policy 1
-      set -- "${command_args[@]}"
+      set -- ${command_args[@]+"${command_args[@]}"}
       echo 'heavy: already inside a heavy run on this lock; running the command directly' >&2
       set +e
       run_command "$@"
@@ -548,7 +670,7 @@ if [[ "${HEAVY_RUN:-}" = "$LEDGER/"*.run && "${HEAVY_RUN#"$LEDGER/"}" != */* ]];
 fi
 flock -u 8
 run_policy 0
-set -- "${command_args[@]}"
+set -- ${command_args[@]+"${command_args[@]}"}
 prog=$(ext basename -- "$1")
 run_reserve=$((max_bytes / 1048576))
 if [ "$admission" = learned ]; then
@@ -645,8 +767,8 @@ evaluate_candidate() {
     elif [ "$n" -gt 0 ] && ext awk -v current_load="$load_start" -v limit="$e_load" 'BEGIN {exit !(limit>0 && current_load>=limit)}'; then
       candidate_reason=load; candidate_message="waiting for load: $load_start at or above $e_load"
     else
-      for key in "${e_keys[@]}"; do
-        for other_key in "${running_keys[@]}"; do [ "$key" != "$other_key" ] || conflict=1; done
+      for key in ${e_keys[@]+"${e_keys[@]}"}; do
+        for other_key in ${running_keys[@]+"${running_keys[@]}"}; do [ "$key" != "$other_key" ] || conflict=1; done
       done
       if [ "$conflict" = 1 ]; then candidate_reason=key; candidate_message='waiting for an exclusive key'; fi
     fi
@@ -671,7 +793,7 @@ while :; do
       waiting_paths[$i]=$path; waiting_tickets[$i]=$e_ticket
     elif [ "$e_state" = running ]; then
       n=$((n + 1)); [ "$e_mode" != exclusive ] || exclusive=1
-      running_keys+=("${e_keys[@]}")
+      running_keys+=(${e_keys[@]+"${e_keys[@]}"})
       if [ -n "${orphaned[$path]:-}" ]; then
         orphan_units+="${orphan_units:+, }$e_unit.scope"
         [ "$e_mode" != exclusive ] || orphan_exclusive+="${orphan_exclusive:+, }$e_unit.scope"
@@ -693,7 +815,7 @@ while :; do
   effective=$((avail_start - held))
   now=$(ext date +%s)
   head= head_reason= head_since=0 earlier_passer=0
-  for path in "${waiting_paths[@]}"; do
+  for path in ${waiting_paths[@]+"${waiting_paths[@]}"}; do
     [ "$path" != "$entry" ] || break
     parse_entry "$path" || continue
     evaluate_candidate
@@ -709,7 +831,7 @@ while :; do
   done
   parse_entry "$entry" || { echo 'heavy: own run entry is corrupt' >&2; exit 75; }
   evaluate_candidate
-  reason=$candidate_reason message=$candidate_message cap_mb=$candidate_cap need=$candidate_need
+  reason=$candidate_reason message=$candidate_message cap_mb=$candidate_cap
   if [ "$older" -gt 0 ]; then
     can_pass=0
     case "$head_reason" in
@@ -779,21 +901,32 @@ cap=$cap_mb
 [ "$entry_unit" != none ] || cap=none
 peak_file=$(ext mktemp "$state/heavy-peak.XXXXXX") || { echo "heavy: cannot create peak sample in $state (${origins[state_dir]})" >&2; exit 64; }
 # Each run owns its samples and note. Failed reads leave the last good sample.
+declare -A throttle_base=()
+for file in "${HEAVY_SYSFS_ROOT:-/sys}"/devices/system/cpu/cpu*/thermal_throttle/{core,package}_throttle_total_time_ms; do
+  raw=
+  IFS= read -r raw 2>/dev/null < "$file" || continue
+  [[ "$raw" =~ ^[0123456789]{1,15}$ ]] || continue
+  throttle_base[$file]=$raw
+done
 sample_metrics() {
-  local minimum=$avail_start temperature=null throttled=null available raw file ignored
+  local minimum=$avail_start temperature=null throttled=null available raw file delta
   if [ -r "$peak_file.metrics" ]; then read -r minimum temperature throttled < "$peak_file.metrics" || true; fi
   available=$(ext avail_mb) || available=$minimum
   [ "$available" -ge "$minimum" ] || minimum=$available
-  for file in "${HEAVY_SYSFS_ROOT:-/sys}"/class/thermal/thermal_zone*/temp; do
+  for file in "${HEAVY_SYSFS_ROOT:-/sys}"/class/thermal/thermal_zone*/temp "${HEAVY_SYSFS_ROOT:-/sys}"/class/hwmon/hwmon*/temp*_input; do
     raw=
     IFS= read -r raw 2>/dev/null < "$file" || continue
     [[ "$raw" =~ ^-?[0123456789]{1,9}$ ]] || continue
     if [ "$temperature" = null ] || [ "$raw" -gt "$temperature" ]; then temperature=$raw; fi
   done
-  raw=$(ext awk '$1=="throttled_usec" && $2 ~ /^[0123456789]+$/ {print $2; exit}' "$cg/cpu.stat" 2>/dev/null) || raw=
-  if [[ "$raw" =~ ^[0123456789]{1,15}$ ]]; then
-    if [ "$throttled" = null ] || [ "$raw" -gt "$throttled" ]; then throttled=$raw; fi
-  fi
+  for file in "${!throttle_base[@]}"; do
+    raw=
+    IFS= read -r raw 2>/dev/null < "$file" || continue
+    [[ "$raw" =~ ^[0123456789]{1,15}$ ]] || continue
+    delta=$((10#$raw - 10#${throttle_base[$file]}))
+    [ "$delta" -ge 0 ] || delta=0
+    if [ "$throttled" = null ] || [ "$delta" -gt "$throttled" ]; then throttled=$delta; fi
+  done
   printf '%s %s %s\n' "$minimum" "$temperature" "$throttled" > "$peak_file.metrics.tmp" && ext mv -f "$peak_file.metrics.tmp" "$peak_file.metrics"
   if [ "$cap" != none ]; then ext cat "$cg/memory.peak" 2>/dev/null > "$peak_file.tmp" && ext mv -f "$peak_file.tmp" "$peak_file"; fi
   return 0
@@ -821,7 +954,7 @@ if [ "$cap" = none ]; then
 else
   slice_args=()
   [ "$entry_slice" = app.slice ] || slice_args=(--slice="$entry_slice")
-  run_command systemd-run --user --scope --quiet --unit="$unit" -p MemoryMax="${cap_mb}M" -p MemorySwapMax="${values[swap_max]}" "${slice_args[@]}" -- "$@"
+  run_command systemd-run --user --scope --quiet --unit="$unit" -p MemoryMax="${cap_mb}M" -p MemorySwapMax="${values[swap_max]}" ${slice_args[@]+"${slice_args[@]}"} -- "$@"
 fi
 rc=$?
 end=$(ext date +%s)
@@ -854,7 +987,7 @@ log_line=$(ext jq -nc --arg ts "$(ext date -u +%FT%TZ)" --arg cwd "$PWD" --arg p
     wait_secs:$wait_secs,runs_at_start:$runs,held_mb_at_start:$held,
     kind:$kind,repo:$repo,reserve_mb:$reserve,passed:$passed,min_avail_mb:$minimum,
     max_temp_c:(if $temperature==null then null else $temperature/1000 end),
-    throttled_ms:(if $throttled==null then null else $throttled/1000 end),tree:$tree} +
+    throttled_ms:$throttled,tree:$tree} +
    (if $note==null then {} else {note:$note} end) +
    (if $ARGS.named | has("cmd") then {cmd:$ARGS.named.cmd} else {} end)' 2>/dev/null)
 log_ok=0

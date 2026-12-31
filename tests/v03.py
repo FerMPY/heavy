@@ -370,15 +370,17 @@ while True: time.sleep(.1)
     def test_log_samples_note_and_optional_kernel_fields(self):
         thermal=self.p/'sys/class/thermal/thermal_zone0'; thermal.mkdir(parents=True)
         (thermal/'temp').write_text('40000\n')
+        throttle=self.p/'sys/devices/system/cpu/cpu0/thermal_throttle'; throttle.mkdir(parents=True)
+        (throttle/'core_throttle_total_time_ms').write_text('100\n')
         p=self.start('a',HEAVY_SYSFS_ROOT=str(self.p/'sys'))
         unit=self.entry(p).read_text().splitlines()[0].split()[8]
         self.memory(120); (thermal/'temp').write_text('55500\n')
-        (self.app/(unit+'.scope')/'cpu.stat').write_text('throttled_usec 2500\n')
-        self.await_(lambda:any(x.read_text().startswith('120 55500 2500') for x in (self.p/'state').glob('*.metrics')))
+        (throttle/'core_throttle_total_time_ms').write_text('125\n')
+        self.await_(lambda:any(x.read_text().startswith('120 55500 25') for x in (self.p/'state').glob('*.metrics')))
         self.memory(230); (thermal/'temp').write_text('35000\n')
         self.release('a',p)
         row=self.logs()[-1]
-        self.assertEqual((row['min_avail_mb'],row['max_temp_c'],row['throttled_ms']),(120,55.5,2.5))
+        self.assertEqual((row['min_avail_mb'],row['max_temp_c'],row['throttled_ms']),(120,55.5,25))
         self.assertEqual((row['kind'],row['repo'],row['reserve_mb'],row['passed']),('other',self.p.name,100,False))
         self.assertIsNone(row['tree']); self.assertNotIn('cmd',row); self.assertNotIn('note',row)
         r=self.run_heavy('bash','-c','printf \'{"checked":3}\\n\' > "$HEAVY_NOTE_FILE"; exit 23',HEAVY_SYSFS_ROOT=str(self.p/'missing'))
@@ -413,5 +415,60 @@ while True: time.sleep(.1)
         # Remove the sensor input only after the command has started.
         r=self.run_heavy('bash','-c','printf "broken\\n" > "$HEAVY_MEMINFO"; exit 23')
         self.assertEqual(r.returncode,23,r.stderr); self.assertEqual(self.logs()[-1]['rc'],23)
+
+    def test_status_empty_running_waiting_and_bad_entries(self):
+        empty=self.run_heavy('--status','--json'); self.assertEqual(empty.returncode,0,empty.stderr)
+        self.assertEqual(json.loads(empty.stdout),{'version':1,'running':[],'waiting':[]})
+        self.assertIn('No running',self.run_heavy('--status').stdout)
+        self.assertFalse((self.p/'systemd.calls').exists())
+        p=self.start('a',**self.policy(['repo=one','kind=build','key=db']))
+        q=self.launch('b',**self.policy(['repo=two','kind=test','key=db'])); self.waiting('b',q,'exclusive key')
+        bad=self.p/'lock.runs/900-99999-bad.run'; bad.write_text('not a run\n')
+        result=self.run_heavy('--status','--json'); self.assertEqual(result.returncode,0,result.stderr)
+        status=json.loads(result.stdout); self.assertEqual(len(status['running']),1); self.assertEqual(len(status['waiting']),1)
+        row=status['running'][0]; self.assertEqual((row['repo'],row['kind'],row['reserve_mb']),( 'one','build',100)); self.assertIsInstance(row['age_s'],int)
+        row=status['waiting'][0]; self.assertEqual((row['repo'],row['kind'],row['reason']),('two','test','key'))
+        self.assertFalse(bad.exists())
+        text=self.run_heavy('--status'); self.assertEqual(text.returncode,0,text.stderr); self.assertIn('reserve (MB)',text.stdout); self.assertIn('one',text.stdout); self.assertIn('key',text.stdout)
+        self.release('a',p); self.await_(lambda:self.started('b')); self.release('b',q)
+
+    def test_summary_empty_bad_history_aliases_percentiles_heat_repeats(self):
+        empty=self.run_heavy('--summary','--json'); self.assertEqual(empty.returncode,0,empty.stderr)
+        data=json.loads(empty.stdout); self.assertEqual(data,dict(version=1,days=7,kinds=[],heat=dict(max_temp_c=None,throttled_ms=None),repeats=[]))
+        self.assertIn('heat:',self.run_heavy('--summary').stdout)
+        ts=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime())
+        rows=[dict(ts=ts,kind='build',repo='one',tree='abc123',rc=137 if i==4 else 0,secs=(i+1)*2,
+                   peak_mb=(i+1)*10 if i<4 else None,reserve_mb=25,max_temp_c=60+i*5,throttled_ms=i,
+                   **{['wait_secs','wait_s','waited_s','wait_secs','wait_secs'][i]:i*10}) for i in range(5)]
+        with (self.p/'log').open('w') as f:
+            for row in rows: f.write(json.dumps(row)+'\n')
+            f.write('broken\nnull\n[]\n{"secs":"bad","rc":0}\n')
+            f.write(json.dumps(dict(ts='2000-01-01T00:00:00Z',secs=1,rc=0))+'\n')
+        r=self.run_heavy('--summary','7','--json'); self.assertEqual(r.returncode,0,r.stderr)
+        data=json.loads(r.stdout)
+        self.assertEqual(data['kinds'],[dict(kind='build',runs=5,wait_s=dict(p50=20,p95=40,total=100),duration_s=dict(p50=6),peak_mb=dict(p95=40),over_reserve=2,rc137=1)])
+        self.assertEqual(data['heat'],dict(max_temp_c=80,throttled_ms=10))
+        self.assertEqual(data['repeats'],[dict(repo='one',kind='build',tree='abc123',successful_runs=4,repeats=3)])
+        text=self.run_heavy('--summary','7'); self.assertEqual(text.returncode,0,text.stderr)
+        self.assertIn('20/40/100',text.stdout); self.assertIn('repeat: one build abc123: 3',text.stdout)
+        r=self.run_heavy('--summary','0','--json'); self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(sum(x['runs'] for x in json.loads(r.stdout)['kinds']),6)
+        (self.p/'log').write_text('invalid\nnull\n[]\n{}\n')
+        for cmd in [('--summary',),('--summary','--json'),('--status',),('--status','--json')]:
+            self.assertEqual(self.run_heavy(*cmd).returncode,0,cmd)
+
+    def test_new_settings_sources_validation_help_and_report_arguments(self):
+        for key,bad in [('admission','maybe'),('margin_mb','08'),('total_max','1024'),('slice','../bad.slice'),('policy','relative'),
+                        ('pass_max_mb','-1'),('pass_wait_s','abc'),('swap_max','1m'),('max_load','abc'),('reap_on_signal','yes')]:
+            name='HEAVY_'+key.upper()
+            r=self.run_heavy('true',**{name:bad}); self.assertEqual(r.returncode,64,(key,r.stderr)); self.assertIn(name,r.stderr)
+            cfg=self.p/'config'; cfg.write_text(f'{key}={bad}\n')
+            r=self.run_heavy('true',HEAVY_CONFIG=str(cfg)); self.assertEqual(r.returncode,64,(key,r.stderr)); self.assertIn(str(cfg)+':1',r.stderr)
+        for cmd in [('--status','3'),('--summary','-1'),('--summary','08'),('--summary','1','2'),('--status','--json','--json')]:
+            self.assertEqual(self.run_heavy(*cmd).returncode,64,cmd)
+        r=self.run_heavy('--help'); self.assertEqual(r.returncode,0,r.stderr)
+        for name in ['ADMISSION','MARGIN_MB','TOTAL_MAX','SLICE','POLICY','PASS_MAX_MB','PASS_WAIT_S','SWAP_MAX','MAX_LOAD','REAP_ON_SIGNAL','RUN_RESERVE_MB','NOTE_FILE']:
+            self.assertIn('HEAVY_'+name,r.stdout)
+        self.assertIn('--status',r.stdout); self.assertIn('--summary',r.stdout)
 
 if __name__=='__main__': unittest.main(verbosity=2)
