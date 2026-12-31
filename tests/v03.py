@@ -87,7 +87,7 @@ class Scheduler(unittest.TestCase):
 
     def launch(self, name, *, heavy=HEAVY, cmd=None, **extra):
         err=open(self.p/(name+'.err'),'w'); self.handles.append(err)
-        proc=subprocess.Popen([str(heavy),*(cmd or ['python3','-c',COMMAND,str(self.p/name)])],
+        proc=subprocess.Popen([*([str(heavy)] if heavy else []),*(cmd or ['python3','-c',COMMAND,str(self.p/name)])],
                               env=self.env|extra,cwd=self.p,stdout=subprocess.DEVNULL,stderr=err,start_new_session=True)
         self.jobs.append(proc); return proc
 
@@ -116,7 +116,7 @@ class Scheduler(unittest.TestCase):
         self.await_(lambda: any(text.splitlines()[0].split()[3]==str(proc.pid) and ' waiting ' in text.splitlines()[0] for p,text in self.entries()) and reason in (self.p/(name+'.err')).read_text())
         self.assertFalse(self.started(name))
     def reserve(self, proc): return int(self.entry(proc).read_text().splitlines()[1].split()[3])
-    def learned(self, **extra): return dict(HEAVY_ADMISSION='learned',HEAVY_MARGIN_MB='40',**extra)
+    def learned(self, **extra): return dict(HEAVY_ADMISSION='learned',HEAVY_MARGIN_MB='40')|extra
 
     def history(self, peaks):
         with (self.p/'log').open('w') as f:
@@ -300,5 +300,67 @@ sys.exit(int(os.environ.get('POLICY_RC','0')))
         self.await_(lambda:any(self.started('s'+str(i)) for i in range(5)))
         self.await_(lambda:all(any(text.splitlines()[0].split()[3]==str(proc.pid) and text.splitlines()[1].split()[7]!='none' for _,text in self.entries()) or self.started('s'+str(i)) for i,proc in enumerate(contenders)))
         self.assertEqual(sum(self.started('s'+str(i)) for i in range(5)),1)
+
+    def test_swap_and_load_gate(self):
+        self.memory(1000)
+        load=self.p/'loadavg'; load.write_text('2.00 1.0 1.0 1/2 3\n')
+        p=self.start('a',HEAVY_MAX_LOAD='2',HEAVY_LOADAVG=str(load),HEAVY_SWAP_MAX='1M')
+        self.assertIn('MemorySwapMax=1M',(self.p/'systemd.calls').read_text())
+        q=self.launch('b',HEAVY_MAX_LOAD='2',HEAVY_LOADAVG=str(load)); self.waiting('b',q,'waiting for load')
+        load.write_text('1.99 1.0 1.0 1/2 3\n')
+        self.await_(lambda:self.started('b')); self.release('b',q); self.release('a',p)
+
+    def test_signal_reaps_scope_and_preserves_status(self):
+        self.memory(1000)
+        p=self.start('other')
+        for name,enabled in [('off','0'),('on','1')]:
+            q=self.start(name,HEAVY_REAP_ON_SIGNAL=enabled,TEST_LINGER='1',TEST_RC='137')
+            unit=self.entry(q).read_text().splitlines()[0].split()[8]
+            self.release(name,q,137)
+            calls=(self.p/'systemctl.calls').read_text() if (self.p/'systemctl.calls').exists() else ''
+            self.assertEqual(('stop '+unit+'.scope') in calls,enabled=='1')
+            self.assertIsNone(p.poll()); self.assertTrue(self.entry(p).exists())
+        self.release('other',p)
+
+    def test_waiter_leaves_when_caller_killed_even_with_busy_mutex(self):
+        p=self.start('owner',HEAVY_MAX_RUNS='1')
+        parent_code='''import os, pathlib, subprocess, sys, time
+child=subprocess.Popen([sys.argv[1],'touch',sys.argv[2]])
+pathlib.Path(sys.argv[3]).write_text(str(child.pid))
+while True: time.sleep(.1)
+'''
+        parent=self.launch('parent',heavy=None,cmd=['python3','-c',parent_code,str(HEAVY),str(self.p/'forbidden'),str(self.p/'waiter.pid')])
+        self.await_(lambda:(self.p/'waiter.pid').exists())
+        pid=int((self.p/'waiter.pid').read_text())
+        self.await_(lambda:any(text.splitlines()[0].split()[3]==str(pid) and ' waiting ' in text.splitlines()[0] for _,text in self.entries()))
+        with (self.p/'lock.runs/lock').open() as mutex:
+            fcntl.flock(mutex,fcntl.LOCK_EX)
+            os.kill(parent.pid,signal.SIGKILL); parent.wait(timeout=3)
+            # We hold the mutex throughout: checking parent death must interrupt a long wait.
+            def exited():
+                stat=Path(f'/proc/{pid}/stat')
+                return not stat.exists() or stat.read_text().split(') ',1)[1].startswith('Z ')
+            self.await_(exited,timeout=5)
+        self.release('owner',p)
+        self.assertFalse((self.p/'forbidden').exists())
+        self.assertFalse(any(text.splitlines()[0].split()[3]==str(pid) for _,text in self.entries()))
+
+    def test_real_021_fixture_mixed_orders_no_overcommit_or_fifo_loss(self):
+        old=ROOT/'tests/fixtures/heavy-0.2.1'
+        original=subprocess.check_output(['git','-C',str(ROOT),'show','v0.2.1:heavy'])
+        self.assertEqual(old.read_bytes(),original)
+        self.memory(219)
+        for first,second in [(old,HEAVY),(HEAVY,old)]:
+            p=self.start('a',heavy=first,**(self.learned(HEAVY_RUN_RESERVE_MB='100',HEAVY_MARGIN_MB='20') if first==HEAVY else {}))
+            owned=self.entry(p)
+            q=self.launch('b',heavy=second,**(self.learned(HEAVY_RUN_RESERVE_MB='100',HEAVY_MARGIN_MB='20') if second==HEAVY else {}))
+            self.waiting('b',q,'waiting for memory'); self.assertTrue(owned.exists())
+            r=self.launch('c',heavy=first,HEAVY_MEM_MAX='10M')
+            self.waiting('c',r,'waiting in line'); self.assertTrue(owned.exists())
+            self.release('a',p); self.await_(lambda:self.started('b')); self.await_(lambda:self.started('c'))
+            self.assertIn(' running ',self.entry(q).read_text().splitlines()[0])
+            self.release('c',r); self.release('b',q)
+            for f in self.p.glob('*.start'): f.unlink()
+            for f in self.p.glob('*.release'): f.unlink()
 
 if __name__=='__main__': unittest.main(verbosity=2)
