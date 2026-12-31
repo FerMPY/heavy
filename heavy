@@ -104,7 +104,7 @@ elif [ -f "$config_file" ] && [ -r "$config_file" ]; then
     if [[ "$line" != *=* ]]; then config_warn 'expected key = value'; continue; fi
     trim "${line%%=*}"; key=$trimmed
     case "$key" in
-      state_dir|lock|runlog|mem_max|min_avail_mb|reserve_mb|wait_max_s|log_commands|max_runs|admission|margin_mb|total_max|slice) ;;
+      state_dir|lock|runlog|mem_max|min_avail_mb|reserve_mb|wait_max_s|log_commands|max_runs|admission|margin_mb|total_max|slice|policy) ;;
       *) config_warn "unknown key: $key"; continue ;;
     esac
     trim "${line#*=}"; value=$trimmed
@@ -165,6 +165,8 @@ setting admission HEAVY_ADMISSION full
 setting margin_mb HEAVY_MARGIN_MB 4096
 setting total_max HEAVY_TOTAL_MAX "${total_mb}M"
 setting slice HEAVY_SLICE heavy.slice
+setting policy HEAVY_POLICY ""
+[ -z "${values[policy]}" ] || path_setting policy
 path_setting lock; path_setting runlog
 for key in min_avail_mb reserve_mb wait_max_s max_runs margin_mb; do
   [[ "${values[$key]}" =~ ^(0|[123456789][0123456789]{0,9})$ ]] || invalid "$key" 'expected 0 or up to ten decimal digits without leading zeros'
@@ -232,21 +234,67 @@ if [ -n "$common" ]; then
 else repo=${PWD##*/}; fi
 admission=${values[admission]}
 run_reserve=$((max_bytes / 1048576))
-if [ "$admission" = learned ]; then
-  if [ -n "${HEAVY_RUN_RESERVE_MB:-}" ]; then
-    [[ "$HEAVY_RUN_RESERVE_MB" =~ ^[123456789][0123456789]{0,9}$ ]] || { echo 'heavy: invalid HEAVY_RUN_RESERVE_MB: expected positive whole MB' >&2; exit 64; }
-    run_reserve=$HEAVY_RUN_RESERVE_MB
-  else
-    # Nearest-rank p80, then ten percent, rounded up to a whole MB.
-    run_reserve=$(ext jq -Rn --arg repo "$repo" --arg kind "$kind" --argjson cap "$run_reserve" '
-      [inputs | fromjson? | objects | select(.repo == $repo and .kind == $kind)
-       | select((.secs|type)=="number" and .secs>=2 and (.peak_mb|type)=="number" and .peak_mb>=0)]
-      | .[-60:] | map(.peak_mb) | sort
-      | if length<5 then ([8192,$cap]|min)
-        else .[((length*0.8|ceil)-1)]*11/10|ceil|([.,2048]|max)|([.,$cap]|min) end
-    ' 2>/dev/null < "$RUNLOG") || run_reserve=$((run_reserve < 8192 ? run_reserve : 8192))
+
+command_args=("$@")
+keys=() policy_reserve= policy_alone=0 policy_file=
+policy_error() { echo "heavy: invalid policy output: $*" >&2; exit 64; }
+run_policy() {
+  [ -n "${values[policy]}" ] || return 0
+  command -v jq >/dev/null || { echo 'heavy: policy requires jq' >&2; exit 64; }
+  local nested=$1 status record value bytes encoded
+  local -a args=()
+  policy_file=$(ext mktemp "$state/heavy-policy.XXXXXX") || exit 64
+  if HEAVY_NESTED=$nested run_command "${values[policy]}" "${command_args[@]}" > "$policy_file"; then status=0; else status=$?; fi
+  case "$status" in
+    0) ;;
+    65) exit 65 ;;
+    *) echo "heavy: policy exited $status" >&2; exit 64 ;;
+  esac
+  record=
+  while IFS= read -r -d '' record; do
+    [[ "$record" == *=* ]] || policy_error 'expected name=value'
+    value=${record#*=}
+    case "${record%%=*}" in
+      arg) args+=("$value") ;;
+      kind|repo)
+        [ -n "$value" ] || policy_error 'empty kind or repo'
+        if [ "$nested" = 0 ]; then
+          if [[ "$record" == kind=* ]]; then kind=$value; else repo=$value; fi
+        fi
+        ;;
+      reserve_mb)
+        [[ "$value" =~ ^[123456789][0123456789]{0,9}$ ]] || policy_error 'reserve_mb must be positive whole MB'
+        [ "$nested" = 1 ] || policy_reserve=$value
+        ;;
+      mem_max)
+        [[ "$value" =~ ^[123456789][0123456789]*[KMGTP]?$ ]] || policy_error 'mem_max must be a positive IEC size (bare numbers are bytes)'
+        bytes=$(ext numfmt --from=iec -- "$value" 2>/dev/null) || policy_error 'cannot convert mem_max'
+        [ "${#bytes}" -le 18 ] && [ "$bytes" -ge 1048576 ] || policy_error 'mem_max must be at least 1 MB and at most 18 decimal bytes'
+        if [ "$nested" = 0 ]; then max_bytes=$bytes; MEM_MAX=$value; fi
+        ;;
+      key)
+        [ -n "$value" ] || policy_error 'empty key'
+        if [ "$nested" = 0 ]; then
+          encoded=$(ext jq -anc --arg key "$value" '$key') || policy_error 'cannot encode key'
+          keys+=("$encoded")
+        fi
+        ;;
+      alone)
+        [ "$value" = 1 ] || policy_error 'alone must be 1'
+        [ "$nested" = 1 ] || policy_alone=1
+        ;;
+      *) policy_error 'unknown record' ;;
+    esac
+    record=
+  done < "$policy_file"
+  [ -z "$record" ] || policy_error 'records must end with NUL'
+  ext rm -f -- "$policy_file"; policy_file=
+  if [ "${#args[@]}" -gt 0 ]; then
+    [ -n "${args[0]}" ] || policy_error 'empty command'
+    command_args=("${args[@]}")
   fi
-fi
+}
+
 MAX_RUNS=${values[max_runs]}
 CGROOT=${HEAVY_CGROUP_ROOT:-/sys/fs/cgroup}
 if ! resolved_lock=$(ext realpath -m -- "$LOCK" 2>/dev/null && printf '.'); then
@@ -280,6 +328,7 @@ parse_entry() {
   [[ "$e_state" != waiting || "$e_cap" = 0 ]] || return 1
   e_admission=full e_reserve=$e_cap e_slice=app.slice e_arrival=0 e_since=0 e_reason=unknown
   e_requested=$e_cap e_min=0 e_margin=4096 e_free=0 e_info='{}'
+  e_keys=()
   local line ignored meta_version
   {
     IFS= read -r ignored
@@ -294,15 +343,22 @@ parse_entry() {
       IFS= read -r line || return 1
       [[ "$line" == 'heavy-info '* ]] || return 1
       e_info=${line#heavy-info }
+      while IFS= read -r line; do
+        [[ "$line" == 'heavy-key '* ]] || break
+        e_keys+=("${line#heavy-key }")
+      done
     fi
   } 2>/dev/null < "$1"
 }
 write_entry() {
   # Version 1's first line is intentionally unchanged: old heavy reserves the cap.
   printf 'heavy-run 1 %s %s %s %s %s %s %s\n' "$ticket" "$$" "$1" "$mode" "$2" "$MAX_RUNS" "$entry_unit" > "$entry"
-  printf 'heavy-meta 1 %s %s %s %s %s %s %s %s %s %s\nheavy-info %s\n%s\n' \
+  printf 'heavy-meta 1 %s %s %s %s %s %s %s %s %s %s\nheavy-info %s\n' \
     "$admission" "$run_reserve" "$entry_slice" "$arrival" "$pass_since" "$wait_reason" "$((max_bytes / 1048576))" \
-    "$MIN_AVAIL_MB" "${values[margin_mb]}" "$RESERVE_MB" "$info" "$holder_line" >> "$entry"
+    "$MIN_AVAIL_MB" "${values[margin_mb]}" "$RESERVE_MB" "$info" >> "$entry"
+  local key
+  for key in "${keys[@]}"; do printf 'heavy-key %s\n' "$key" >> "$entry"; done
+  printf '%s\n' "$holder_line" >> "$entry"
 }
 slice_path() {
   local name=${1%.slice} component prefix= result=$user_cg
@@ -363,7 +419,7 @@ rewrite_holder() {
       fi
     done
     for path in ${ordered[@]+"${ordered[@]}"}; do
-      { IFS= read -r ignored; while IFS= read -r line; do case "$line" in 'heavy-meta '*|'heavy-info '*) continue ;; esac; printf '%s\n' "$line"; done; } < "$path" >> "$HOLDER" || failed=1
+      { IFS= read -r ignored; while IFS= read -r line; do case "$line" in 'heavy-meta '*|'heavy-info '*|'heavy-key '*) continue ;; esac; printf '%s\n' "$line"; done; } < "$path" >> "$HOLDER" || failed=1
     done
   fi
   if [ "$failed" = 1 ] && [ "$holder_warned" = 0 ]; then
@@ -402,6 +458,7 @@ cleanup() {
   [ "$mutex_open" = 0 ] || finish_entry
   [ -z "$sampler" ] || kill "$sampler" 2>/dev/null
   [ -z "$peak_file" ] || ext rm -f -- "$peak_file" "$peak_file.tmp"
+  [ -z "$policy_file" ] || ext rm -f -- "$policy_file"
   return 0
 }
 trap cleanup EXIT
@@ -436,6 +493,8 @@ if [[ "${HEAVY_RUN:-}" = "$LEDGER/"*.run && "${HEAVY_RUN#"$LEDGER/"}" != */* ]];
       flock -u 8
       exec 7>&- 8>&- 9>&-
       mutex_open=0
+      run_policy 1
+      set -- "${command_args[@]}"
       echo 'heavy: already inside a heavy run on this lock; running the command directly' >&2
       set +e
       run_command "$@"
@@ -444,6 +503,29 @@ if [[ "${HEAVY_RUN:-}" = "$LEDGER/"*.run && "${HEAVY_RUN#"$LEDGER/"}" != */* ]];
   fi
 fi
 flock -u 8
+run_policy 0
+set -- "${command_args[@]}"
+prog=$(ext basename -- "$1")
+run_reserve=$((max_bytes / 1048576))
+if [ "$admission" = learned ]; then
+  if [ -n "${HEAVY_RUN_RESERVE_MB:-}" ]; then
+    [[ "$HEAVY_RUN_RESERVE_MB" =~ ^[123456789][0123456789]{0,9}$ ]] || { echo 'heavy: invalid HEAVY_RUN_RESERVE_MB: expected positive whole MB' >&2; exit 64; }
+    run_reserve=$HEAVY_RUN_RESERVE_MB
+  elif [ -n "$policy_reserve" ]; then
+    run_reserve=$policy_reserve
+  else
+    # Nearest-rank p80, then ten percent, rounded up to a whole MB.
+    run_reserve=$(ext jq -Rn --arg repo "$repo" --arg kind "$kind" --argjson cap "$run_reserve" '
+      [inputs | fromjson? | objects | select(.repo == $repo and .kind == $kind)
+       | select((.secs|type)=="number" and .secs>=2 and (.peak_mb|type)=="number" and .peak_mb>=0)]
+      | .[-60:] | map(.peak_mb) | sort
+      | if length<5 then ([8192,$cap]|min)
+        else .[((length*0.8|ceil)-1)]*11/10|ceil|([.,2048]|max)|([.,$cap]|min) end
+    ' 2>/dev/null < "$RUNLOG") || run_reserve=$((run_reserve < 8192 ? run_reserve : 8192))
+  fi
+fi
+info=$(ext jq -nc --arg repo "$repo" --arg kind "$kind" '{repo:$repo,kind:$kind}' 2>/dev/null) || info='{}'
+
 mode=exclusive entry_unit=$unit mode_message=
 if [ "${HEAVY_SKIP_SYSTEMD:-0}" = 1 ] || ! ext systemd-run --user --scope --quiet --unit="$unit-probe" -- true 2>/dev/null; then
   entry_unit=none
@@ -476,6 +558,7 @@ if [ "$admission" = learned ]; then
   fi
 fi
 
+[ "$policy_alone" = 0 ] || mode=exclusive
 holder_prog=$prog
 [ "$log_commands" != true ] || holder_prog=$*
 holder_line="pid $$ since $(ext date -u +%FT%TZ) in $PWD: $holder_prog"
@@ -495,7 +578,7 @@ while :; do
   sweep
   parse_entry "$entry" || { echo 'heavy: own run entry is corrupt' >&2; exit 75; }
   n=0 held=0 reservers=0 older=0 exclusive=0 count_limit=$MAX_RUNS
-  orphan_units= orphan_exclusive=
+  orphan_units= orphan_exclusive= key_conflict=0
   for path in "$LEDGER"/*.run; do
     [ "$path" != "$entry" ] || continue
     if ! parse_entry "$path"; then n=$((n + 1)); exclusive=1; continue; fi
@@ -503,6 +586,9 @@ while :; do
       [ "$e_ticket" -ge "$ticket" ] || older=$((older + 1))
     elif [ "$e_state" = running ]; then
       n=$((n + 1)); [ "$e_mode" != exclusive ] || exclusive=1
+      for key in "${keys[@]}"; do
+        for other_key in "${e_keys[@]}"; do [ "$key" != "$other_key" ] || key_conflict=1; done
+      done
       if [ -n "${orphaned[$path]:-}" ]; then
         orphan_units+="${orphan_units:+, }$e_unit.scope"
         [ "$e_mode" != exclusive ] || orphan_exclusive+="${orphan_exclusive:+, }$e_unit.scope"
@@ -524,6 +610,7 @@ while :; do
   reason= message=
   if [ "$older" -gt 0 ]; then
     reason=line; message="waiting in line behind $older earlier run(s)"
+  elif [ "$key_conflict" = 1 ]; then reason=key; message='waiting for an exclusive key'
   elif { [ "$mode" = exclusive ] && [ "$n" -gt 0 ]; } || [ "$exclusive" = 1 ]; then reason=lock
   elif [ "$mode" = budget ] && [ "$count_limit" != 0 ] && [ "$((n + 1))" -gt "$count_limit" ]; then
     reason=slot; message="waiting for a run slot: $n running, max_runs $count_limit"

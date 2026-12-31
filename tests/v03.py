@@ -169,4 +169,63 @@ class Scheduler(unittest.TestCase):
         q=self.launch('b'); self.waiting('b',q,'waiting for memory')
         self.release('a',p); self.await_(lambda:self.started('b')); self.release('b',q)
 
+    def policy(self, records, **extra):
+        policy=self.bin/'policy'
+        policy.write_text('''#!/usr/bin/env python3
+import json, os, pathlib, sys
+for fd in (7,8,9): assert not pathlib.Path('/proc/self/fd/'+str(fd)).exists()
+pathlib.Path(os.environ['POLICY_SEEN']).write_text(json.dumps([os.getcwd(), sys.argv[1:], os.environ['HEAVY_NESTED']]))
+print('policy notice',file=sys.stderr)
+records=os.environ.get('POLICY_NESTED_RECORDS' if os.environ['HEAVY_NESTED']=='1' else 'POLICY_RECORDS','[]')
+for s in json.loads(records): sys.stdout.buffer.write(s.encode()+b'\\0')
+if os.environ.get('POLICY_TRAILING'): sys.stdout.buffer.write(b'bad')
+sys.exit(int(os.environ.get('POLICY_RC','0')))
+''')
+        policy.chmod(0o755)
+        return dict(HEAVY_POLICY=str(policy),POLICY_RECORDS=json.dumps(records),POLICY_SEEN=str(self.p/'policy.seen'),**extra)
+
+    def test_policy_records_notices_and_arguments(self):
+        options=self.learned(HEAVY_RUN_RESERVE_MB='70')|self.policy(['kind=custom','repo=shared','reserve_mb=80','mem_max=90M','key=db','key=port','alone=1',
+                    'arg=python3','arg=-c','arg=import os; assert not os.path.exists("/proc/self/fd/8")'])
+        r=self.run_heavy('original','argument with spaces',**options)
+        self.assertEqual(r.returncode,0,r.stderr); self.assertIn('policy notice',r.stderr)
+        self.assertEqual(json.loads((self.p/'policy.seen').read_text()),[str(self.p),['original','argument with spaces'],'0'])
+        self.assertIn('MemoryMax=90M',(self.p/'systemd.calls').read_text())
+        # An alone policy remains capped and blocks disjoint work too.
+        p=self.start('a',**self.policy(['alone=1','mem_max=90M']))
+        text=self.entry(p).read_text(); self.assertIn(' exclusive 90 ',text)
+        q=self.launch('b'); self.waiting('b',q,'waiting for the lock')
+        self.release('a',p); self.await_(lambda:self.started('b')); self.release('b',q)
+
+    def test_policy_refusal_crash_unknown_and_bad_values(self):
+        for records,extra,rc in [([],{'POLICY_RC':'65'},65),([],{'POLICY_RC':'7'},64),
+              (['mystery=x'],{},64),(['kind='],{},64),(['repo='],{},64),(['reserve_mb=08'],{},64),
+              (['mem_max=1024'],{},64),(['mem_max=8200P'],{},64),(['key='],{},64),(['alone=0'],{},64),
+              (['arg='],{},64),([] ,{'POLICY_TRAILING':'1'},64)]:
+            with self.subTest(records=records,extra=extra):
+                r=self.run_heavy('touch',str(self.p/'forbidden'),**self.policy(records,**extra))
+                self.assertEqual(r.returncode,rc,r.stderr); self.assertIn('policy notice',r.stderr)
+                self.assertFalse((self.p/'forbidden').exists()); self.assertEqual(self.entries(),[])
+
+    def test_policy_nested_rewrite_refusal_and_ignored_reservations(self):
+        options=self.policy(['kind=parent','key=parent'],POLICY_NESTED_RECORDS=json.dumps(['kind=child','repo=ignored','reserve_mb=1','mem_max=1M','key=parent','alone=1','arg=bash','arg=-c','arg=exit 17']))
+        p=self.start('a',**options)
+        r=self.run_heavy('original',HEAVY_RUN=str(self.entry(p)),**options)
+        self.assertEqual(r.returncode,17,r.stderr); self.assertIn('already inside',r.stderr)
+        self.assertEqual(json.loads((self.p/'policy.seen').read_text())[2],'1')
+        self.assertEqual(len(self.entries()),1)
+        self.assertNotIn('MemoryMax=1M',(self.p/'systemd.calls').read_text())
+        r=self.run_heavy('true',HEAVY_RUN=str(self.entry(p)),**(options|{'POLICY_RC':'65'}))
+        self.assertEqual(r.returncode,65,r.stderr); self.release('a',p)
+
+    def test_keys_conflict_disjoint_and_killed_waiter(self):
+        # Embedded whitespace and newlines must survive the policy and ledger.
+        key='database with\nnewline'
+        p=self.start('a',**self.policy(['key='+key]))
+        q=self.launch('b',**self.policy(['key='+key])); self.waiting('b',q,'exclusive key')
+        os.kill(q.pid,signal.SIGKILL); self.assertEqual(q.wait(timeout=3),-signal.SIGKILL)
+        r=self.start('c',**self.policy(['key=independent'])); self.release('c',r)
+        self.release('a',p)
+        r=self.start('d',**self.policy(['key='+key])); self.release('d',r)
+
 if __name__=='__main__': unittest.main(verbosity=2)
