@@ -263,7 +263,6 @@ LOCK=${values[lock]}; RUNLOG=${values[runlog]}
 MIN_AVAIL_MB=${values[min_avail_mb]}; RESERVE_MB=${values[reserve_mb]}; WAIT_MAX_S=${values[wait_max_s]}
 [ "$MIN_AVAIL_MB" -lt "$total_mb" ] || invalid min_avail_mb "must be below MemTotal ($total_mb MB) and can never be met"
 HOLDER=$LOCK.holder
-prog=$(basename -- "${1:-heavy}")
 export NODE_OPTIONS="${NODE_OPTIONS---max-old-space-size=8192}"
 mkdir -p "$state" "$(dirname "$LOCK")" || { echo 'heavy: cannot create state or lock directory' >&2; exit 64; }
 # Log failures must never replace a completed command's status.
@@ -322,7 +321,7 @@ kind=other
 for word in "$@"; do
   case "${word##*/}" in
     *integration*|e2e) kind=integration; break ;;
-    test|test:*|pytest|jest|vitest) [ "$kind" != other ] || kind=test ;;
+    test|test:*|pytest|jest|vitest) [ "$kind" != other ] || kind='test' ;;
     lint|lint:*|eslint|ruff) [ "$kind" != other ] || kind=lint ;;
     typecheck|type-check|tsc|check-types) [ "$kind" != other ] || kind=typecheck ;;
     install|ci|add) [ "$kind" != other ] || kind=install ;;
@@ -334,10 +333,9 @@ if [ -n "$common" ]; then
   common=${common%$'\n.'}; repo=${common%/*}; repo=${repo##*/}
 else repo=${PWD##*/}; fi
 admission=${values[admission]}
-run_reserve=$((max_bytes / 1048576))
 
 command_args=("$@")
-keys=() policy_reserve='' policy_alone=0 policy_file=''
+key_list='' policy_reserve='' policy_alone=0 policy_file=''
 policy_error() { echo "heavy: invalid policy output: $*" >&2; exit 64; }
 run_policy() {
   [ -n "${values[policy]}" ] || return 0
@@ -376,8 +374,9 @@ run_policy() {
       key)
         [ -n "$value" ] || policy_error 'empty key'
         if [ "$nested" = 0 ]; then
-          encoded=$(ext jq -anc --arg key "$value" '$key') || policy_error 'cannot encode key'
-          keys+=("$encoded")
+          # Old wrappers copy all metadata to the holder, so keep raw keys out.
+          encoded=$(ext sha256sum <<< "$value") || policy_error 'cannot encode key'
+          key_list+=" ${encoded%% *}"
         fi
         ;;
       alone)
@@ -409,17 +408,22 @@ uid=$(ext id -u)
 user_cg=$CGROOT/user.slice/user-$uid.slice/user@$uid.service
 app_cg=$user_cg/app.slice
 unit="heavy-$$-$(ext date +%s)"
-entry= sampler= peak_file= running=0 command_started=0 mutex_open=0 holder_warned=0
+entry='' sampler='' peak_file='' running=0 command_started=0 mutex_open=0 holder_warned=0
 waited=0 ledger_busy=0
-arrival=$(ext date +%s)
 entry_slice=app.slice
-info=$(ext jq -nc --arg repo "$repo" --arg kind "$kind" '{repo:$repo,kind:$kind}' 2>/dev/null) || info='{}'
 pass_since=0 wait_reason=none passed=false
 declare -A orphaned=()
 # Parsed fields are kept separate from this arrival's admission result.
 parse_entry() {
-  local magic version extra
-  IFS=' ' read -r magic version e_ticket e_pid e_state e_mode e_cap e_limit e_unit extra 2>/dev/null < "$1" || return 1
+  local magic version extra line key_list field
+  {
+    IFS=' ' read -r magic version e_ticket e_pid e_state e_mode e_cap e_limit e_unit extra || return 1
+    IFS= read -r line || true
+    if [[ "$line" == 'heavy-meta '* ]]; then
+      IFS= read -r e_info && [[ "$e_info" == 'heavy-info '* ]] || return 1
+      e_info=${e_info#heavy-info }
+    else e_info='{}'; fi
+  } 2>/dev/null < "$1" || return 1
   [[ "$magic" = heavy-run && "$version" = 1 && -z "$extra" ]] || return 1
   [[ "$e_ticket" =~ ^[123456789][0123456789]{0,17}$ && "$e_pid" =~ ^[123456789][0123456789]*$ ]] || return 1
   [[ "$e_state" = waiting || "$e_state" = running ]] || return 1
@@ -427,43 +431,35 @@ parse_entry() {
   [[ "$e_cap" =~ ^(0|[123456789][0123456789]{0,17})$ && "$e_limit" =~ ^(0|[123456789][0123456789]{0,9})$ ]] || return 1
   [[ "$e_unit" = none || "$e_unit" =~ ^heavy-[123456789][0123456789]*-[0123456789]+$ ]] || return 1
   [[ "$e_state" != waiting || "$e_cap" = 0 ]] || return 1
-  e_admission=full e_reserve=$e_cap e_slice=app.slice e_arrival=0 e_since=0 e_reason=unknown
-  e_requested=$e_cap e_min=0 e_margin=4096 e_free=0 e_info='{}' e_passmax=0 e_passwait=0 e_load=0
   e_keys=()
-  local line ignored meta_version
-  {
-    IFS= read -r ignored
-    IFS= read -r line || true
-    if [[ "$line" == 'heavy-meta '* ]]; then
-      read -r ignored meta_version e_admission e_reserve e_slice e_arrival e_since e_reason e_requested e_min e_margin e_free e_passmax e_passwait e_load extra <<< "$line"
-      [[ "$meta_version" = 1 && -z "$extra" && ( "$e_admission" = full || "$e_admission" = learned ) ]] || return 1
-      [[ "$e_load" =~ ^(0|[123456789][0123456789]{0,9})(\.[0123456789]{1,3})?$ ]] || return 1
-      [[ "$e_slice" =~ ^[abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-]+\.slice$ ]] || return 1
-      for ignored in "$e_reserve" "$e_arrival" "$e_since" "$e_requested" "$e_min" "$e_margin" "$e_free" "$e_passmax" "$e_passwait"; do
-        [[ "$ignored" =~ ^(0|[123456789][0123456789]{0,17})$ ]] || return 1
-      done
-      IFS= read -r line || return 1
-      [[ "$line" == 'heavy-info '* ]] || return 1
-      e_info=${line#heavy-info }
-      while IFS= read -r line; do
-        [[ "$line" == 'heavy-key '* ]] || break
-        e_keys+=("${line#heavy-key }")
-      done
-    fi
-  } 2>/dev/null < "$1"
+  if [[ "$line" != 'heavy-meta '* ]]; then
+    # A 0.2.1 waiter has no request details. It must keep its place in line.
+    e_admission=full e_reserve=$e_cap e_slice=app.slice e_arrival=0 e_since=0 e_reason=unknown
+    e_requested=$e_cap e_min=0
+    return 0
+  fi
+  read -r magic version e_admission e_reserve e_slice e_arrival e_since e_reason e_requested e_min e_margin e_free e_passmax e_passwait e_load key_list <<< "$line"
+  [[ "$version" = 1 && ( "$e_admission" = full || "$e_admission" = learned ) ]] || return 1
+  [[ "$e_load" =~ ^(0|[123456789][0123456789]{0,9})(\.[0123456789]{1,3})?$ ]] || return 1
+  [[ "$e_slice" =~ ^[abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-]+\.slice$ ]] || return 1
+  for field in "$e_reserve" "$e_arrival" "$e_since" "$e_requested" "$e_min" "$e_margin" "$e_free" "$e_passmax" "$e_passwait"; do
+    [[ "$field" =~ ^(0|[123456789][0123456789]{0,17})$ ]] || return 1
+  done
+  read -r -a e_keys <<< "$key_list"
+  for field in ${e_keys[@]+"${e_keys[@]}"}; do
+    [[ "$field" =~ ^[0123456789abcdef]{64}$ ]] || return 1
+  done
+  return 0
 }
 write_entry() {
-  # Version 1's first line is intentionally unchanged: old heavy reserves the cap.
-  printf 'heavy-run 1 %s %s %s %s %s %s %s\n' "$ticket" "$$" "$1" "$mode" "$2" "$MAX_RUNS" "$entry_unit" > "$entry"
-  printf 'heavy-meta 1 %s %s %s %s %s %s %s %s %s %s %s %s %s\nheavy-info %s\n' \
-    "$admission" "$run_reserve" "$entry_slice" "$arrival" "$pass_since" "$wait_reason" "$((max_bytes / 1048576))" \
-    "$MIN_AVAIL_MB" "${values[margin_mb]}" "$RESERVE_MB" "${values[pass_max_mb]}" "${values[pass_wait_s]}" "${values[max_load]}" "$info" >> "$entry"
-  local key
-  for key in ${keys[@]+"${keys[@]}"}; do printf 'heavy-key %s\n' "$key" >> "$entry"; done
-  printf '%s\n' "$holder_line" >> "$entry"
+  # Write the legacy header, all admission data and holder in one checked operation.
+  printf '%s\n' \
+    "heavy-run 1 $ticket $$ $1 $mode $2 $MAX_RUNS $entry_unit" \
+    "heavy-meta 1 $admission $run_reserve $entry_slice $arrival $pass_since $wait_reason $request_fields$key_list" \
+    "heavy-info $info" "$holder_line" > "$entry"
 }
 slice_path() {
-  local name=${1%.slice} component prefix= result=$user_cg
+  local name=${1%.slice} component prefix='' result=$user_cg
   if [ "$name" = app ]; then printf '%s\n' "$app_cg"; return; fi
   while [[ "$name" == *-* ]]; do
     component=${name%%-*}; name=${name#*-}; prefix+=$component-
@@ -473,7 +469,8 @@ slice_path() {
 }
 scope_live() {
   # The directory can outlast its last process; this flag includes sub-cgroups.
-  local events="$(slice_path "${2:-app.slice}")/$1.scope/cgroup.events" line
+  local events line
+  events="$(slice_path "${2:-app.slice}")/$1.scope/cgroup.events"
   [ -r "$events" ] || return 1
   {
     while IFS= read -r line || [ -n "$line" ]; do
@@ -501,7 +498,7 @@ sweep() {
   done
 }
 rewrite_holder() {
-  local path line ignored failed=0 i previous ordered_count=0
+  local path line failed=0 i previous ordered_count=0
   local -a ordered=() tickets=()
   # Only callers holding both the run lock and mutex call this function.
   ext rm -f -- "$HOLDER" 2>/dev/null || failed=1
@@ -521,7 +518,13 @@ rewrite_holder() {
       fi
     done
     for path in ${ordered[@]+"${ordered[@]}"}; do
-      { IFS= read -r ignored; while IFS= read -r line; do case "$line" in 'heavy-meta '*|'heavy-info '*|'heavy-key '*) continue ;; esac; printf '%s\n' "$line"; done; } < "$path" >> "$HOLDER" || failed=1
+      {
+        IFS= read -r _
+        IFS= read -r line
+        if [[ "$line" == 'heavy-meta '* ]]; then IFS= read -r _
+        else printf '%s\n' "$line"; fi
+        while IFS= read -r line; do printf '%s\n' "$line"; done
+      } < "$path" >> "$HOLDER" || failed=1
     done
   fi
   if [ "$failed" = 1 ] && [ "$holder_warned" = 0 ]; then
@@ -725,10 +728,12 @@ if [ "$admission" = learned ]; then
 fi
 
 [ "$policy_alone" = 0 ] || mode=exclusive
+request_fields="$((max_bytes / 1048576)) $MIN_AVAIL_MB ${values[margin_mb]} $RESERVE_MB ${values[pass_max_mb]} ${values[pass_wait_s]} ${values[max_load]}"
 holder_prog=$prog
 [ "$log_commands" != true ] || holder_prog=$*
-holder_line="pid $$ since $(ext date -u +%FT%TZ) in $PWD: $holder_prog"
 take_mutex
+arrival=$(ext date +%s)
+holder_line="pid $$ since $(ext date -u +%FT%TZ) in $PWD: $holder_prog"
 sweep
 ticket=1
 for path in "$LEDGER"/*.run; do
@@ -741,9 +746,9 @@ flock -u 8
 # Evaluate one waiting entry against the running snapshot, without queue priority.
 # Callers hold the ledger mutex; passers re-evaluate the head from this same snapshot.
 evaluate_candidate() {
-  candidate_reason= candidate_message=
+  candidate_reason='' candidate_message=
   candidate_cap=$e_requested candidate_need=$e_min
-  local limit=$count_limit key other_key conflict=0
+  local limit=$count_limit key
   if [ "$e_limit" != 0 ] && { [ "$limit" = 0 ] || [ "$e_limit" -lt "$limit" ]; }; then limit=$e_limit; fi
   if [ "$e_requested" = 0 ]; then candidate_reason=legacy; return; fi
   if { [ "$e_mode" = exclusive ] && [ "$n" -gt 0 ]; } || [ "$exclusive" = 1 ]; then
@@ -768,19 +773,21 @@ evaluate_candidate() {
       candidate_reason=load; candidate_message="waiting for load: $load_start at or above $e_load"
     else
       for key in ${e_keys[@]+"${e_keys[@]}"}; do
-        for other_key in ${running_keys[@]+"${running_keys[@]}"}; do [ "$key" != "$other_key" ] || conflict=1; done
+        if [ -n "${running_keys[$key]:-}" ]; then
+          candidate_reason=key; candidate_message='waiting for an exclusive key'; break
+        fi
       done
-      if [ "$conflict" = 1 ]; then candidate_reason=key; candidate_message='waiting for an exclusive key'; fi
     fi
   fi
 }
-last_reason= next_message=0
+declare -A running_keys=()
+last_reason='' next_message=0
 while :; do
   take_mutex
   sweep
   parse_entry "$entry" || { echo 'heavy: own run entry is corrupt' >&2; exit 75; }
   n=0 held=0 reservers=0 older=0 exclusive=0 count_limit=0
-  orphan_units= orphan_exclusive=
+  orphan_units='' orphan_exclusive=
   running_keys=() waiting_paths=() waiting_tickets=()
   for path in "$LEDGER"/*.run; do
     if ! parse_entry "$path"; then n=$((n + 1)); exclusive=1; continue; fi
@@ -793,7 +800,7 @@ while :; do
       waiting_paths[$i]=$path; waiting_tickets[$i]=$e_ticket
     elif [ "$e_state" = running ]; then
       n=$((n + 1)); [ "$e_mode" != exclusive ] || exclusive=1
-      running_keys+=(${e_keys[@]+"${e_keys[@]}"})
+      for key in ${e_keys[@]+"${e_keys[@]}"}; do running_keys[$key]=1; done
       if [ -n "${orphaned[$path]:-}" ]; then
         orphan_units+="${orphan_units:+, }$e_unit.scope"
         [ "$e_mode" != exclusive ] || orphan_exclusive+="${orphan_exclusive:+, }$e_unit.scope"
@@ -814,7 +821,7 @@ while :; do
   load_start=${load_start:-0}
   effective=$((avail_start - held))
   now=$(ext date +%s)
-  head= head_reason= head_since=0 earlier_passer=0
+  head='' head_reason='' head_since=0 earlier_passer=0
   for path in ${waiting_paths[@]+"${waiting_paths[@]}"}; do
     [ "$path" != "$entry" ] || break
     parse_entry "$path" || continue
@@ -873,8 +880,10 @@ while :; do
       ;;
   esac
   message+=$suffix
-  wait_reason=$reason
-  if ! write_entry waiting 0; then echo 'heavy: cannot update waiting entry' >&2; exit 75; fi
+  if [ "$wait_reason" != "$reason" ]; then
+    wait_reason=$reason
+    if ! write_entry waiting 0; then echo 'heavy: cannot update waiting entry' >&2; exit 75; fi
+  fi
   flock -u 8
   if { [ "$reason" != solo_memory ] || [ "$waited" -lt "$WAIT_MAX_S" ]; } &&
      { [ "$reason" != "$last_reason" ] || [ "$waited" -ge "$next_message" ]; }; then

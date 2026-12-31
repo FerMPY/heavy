@@ -3,7 +3,6 @@ import fcntl
 import json
 import os
 from pathlib import Path
-import shutil
 import signal
 import subprocess
 import tempfile
@@ -29,7 +28,7 @@ cg=base/(unit+'.scope'); cg.mkdir(parents=True)
 (cg/'cgroup.events').write_text('populated 1\n')
 (cg/'memory.stat').write_text('anon '+os.environ.get('TEST_ANON_BYTES','0')+'\n')
 (cg/'memory.peak').write_text('5242880\n')
-with open(os.environ['SYSTEMD_CALLS'],'a') as f: f.write(json_line if False else ' '.join(a)+'\n')
+with open(os.environ['SYSTEMD_CALLS'],'a') as f: f.write(' '.join(a)+'\n')
 rc=subprocess.call(cmd)
 if os.environ.get('TEST_LINGER') != '1':
     (cg/'cgroup.events').write_text('populated 0\n')
@@ -149,7 +148,8 @@ class Scheduler(unittest.TestCase):
         q=self.start('b',**self.learned(HEAVY_RUN_RESERVE_MB='150'))
         self.release('b',q)
         # No usage credit when stat cannot be read.
-        scope=next((self.user/'heavy.slice').glob('*.scope')); (scope/'memory.stat').unlink()
+        unit=self.entry(p).read_text().splitlines()[0].split()[8]
+        (self.user/'heavy.slice'/(unit+'.scope')/'memory.stat').unlink()
         q=self.launch('c',**self.learned(HEAVY_RUN_RESERVE_MB='150')); self.waiting('c',q,'waiting for memory')
         self.release('a',p); self.await_(lambda:self.started('c')); self.release('c',q)
 
@@ -191,6 +191,7 @@ sys.exit(int(os.environ.get('POLICY_RC','0')))
         self.assertEqual(r.returncode,0,r.stderr); self.assertIn('policy notice',r.stderr)
         self.assertEqual(json.loads((self.p/'policy.seen').read_text()),[str(self.p),['original','argument with spaces'],'0'])
         self.assertIn('MemoryMax=90M',(self.p/'systemd.calls').read_text())
+        self.assertEqual(self.logs()[-1]['reserve_mb'],70)
         # An alone policy remains capped and blocks disjoint work too.
         p=self.start('a',**self.policy(['alone=1','mem_max=90M']))
         text=self.entry(p).read_text(); self.assertIn(' exclusive 90 ',text)
@@ -221,7 +222,7 @@ sys.exit(int(os.environ.get('POLICY_RC','0')))
     def test_keys_conflict_disjoint_and_killed_waiter(self):
         # Embedded whitespace and newlines must survive the policy and ledger.
         key='database with\nnewline'
-        p=self.start('a',**self.policy(['key='+key]))
+        p=self.start('a',**self.policy(['key=first','key='+key,'key=last']))
         q=self.launch('b',**self.policy(['key='+key])); self.waiting('b',q,'exclusive key')
         os.kill(q.pid,signal.SIGKILL); self.assertEqual(q.wait(timeout=3),-signal.SIGKILL)
         r=self.start('c',**self.policy(['key=independent'])); self.release('c',r)
@@ -235,13 +236,13 @@ sys.exit(int(os.environ.get('POLICY_RC','0')))
         self.release('a',p); self.await_(lambda:self.started('b')); self.release('b',q)
 
     def test_orphan_keeps_keys_until_scope_empties(self):
-        p=self.start('a',**self.policy(['key=db']))
+        p=self.start('a',**self.learned(HEAVY_SLICE='heavy-lab.slice'),**self.policy(['key=db']))
         entry=self.entry(p); unit=entry.read_text().splitlines()[0].split()[8]
         os.kill(p.pid,signal.SIGKILL); self.assertEqual(p.wait(timeout=3),-signal.SIGKILL)
         q=self.launch('b',**self.policy(['key=db'])); self.waiting('b',q,'exclusive key')
         self.assertTrue(entry.exists())
         (self.p/'a.release').touch()
-        self.await_(lambda:'populated 0' in (self.app/(unit+'.scope')/'cgroup.events').read_text())
+        self.await_(lambda:'populated 0' in (self.user/'heavy.slice/heavy-lab.slice'/(unit+'.scope')/'cgroup.events').read_text())
         self.await_(lambda:self.started('b')); self.release('b',q)
 
     def pass_options(self, limit=40, wait=300):
@@ -346,13 +347,23 @@ while True: time.sleep(.1)
         self.assertFalse((self.p/'forbidden').exists())
         self.assertFalse(any(text.splitlines()[0].split()[3]==str(pid) for _,text in self.entries()))
 
+    def test_old_holder_rewrite_does_not_expose_policy_keys(self):
+        p=self.start('a',**self.policy(['key=private-db-label']))
+        q=self.start('b',heavy=ROOT/'tests/fixtures/heavy-0.2.1')
+        holder=(self.p/'lock.holder').read_text()
+        self.assertIn(f'pid {p.pid} ',holder)
+        self.assertIn(f'pid {q.pid} ',holder)
+        self.assertNotIn('private-db-label',holder)
+        self.release('b',q)
+        self.release('a',p)
+
     def test_real_021_fixture_mixed_orders_no_overcommit_or_fifo_loss(self):
         old=ROOT/'tests/fixtures/heavy-0.2.1'
         original=subprocess.check_output(['git','-C',str(ROOT),'show','v0.2.1:heavy'])
         self.assertEqual(old.read_bytes(),original)
         self.memory(219)
         for first,second in [(old,HEAVY),(HEAVY,old)]:
-            p=self.start('a',heavy=first,**(self.learned(HEAVY_RUN_RESERVE_MB='100',HEAVY_MARGIN_MB='20') if first==HEAVY else {}))
+            p=self.start('a',heavy=first,**(self.learned(HEAVY_RUN_RESERVE_MB='1',HEAVY_MARGIN_MB='20') if first==HEAVY else {}))
             owned=self.entry(p)
             q=self.launch('b',heavy=second,**(self.learned(HEAVY_RUN_RESERVE_MB='100',HEAVY_MARGIN_MB='20') if second==HEAVY else {}))
             self.waiting('b',q,'waiting for memory'); self.assertTrue(owned.exists())
