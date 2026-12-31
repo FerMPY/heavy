@@ -81,9 +81,9 @@ class Scheduler(unittest.TestCase):
         # Rename prevents a reader seeing an empty/truncated fixture during a race.
         p=self.p/'meminfo.new'; p.write_text(f'MemTotal: {total*1024} kB\nMemAvailable: {avail*1024} kB\n'); p.replace(self.p/'meminfo')
 
-    def run_heavy(self, *cmd, **extra):
+    def run_heavy(self, *cmd, _cwd=None, **extra):
         env=self.env|extra
-        return subprocess.run([str(HEAVY),*cmd],env=env,cwd=self.p,text=True,capture_output=True,timeout=20)
+        return subprocess.run([str(HEAVY),*cmd],env=env,cwd=_cwd or self.p,text=True,capture_output=True,timeout=20)
 
     def launch(self, name, *, heavy=HEAVY, cmd=None, **extra):
         err=open(self.p/(name+'.err'),'w'); self.handles.append(err)
@@ -257,6 +257,7 @@ sys.exit(int(os.environ.get('POLICY_RC','0')))
         medium=self.launch('medium',HEAVY_MEM_MAX='80M',**self.pass_options()); self.waiting('medium',medium,'waiting in line')
         r=self.start('small',HEAVY_MEM_MAX='30M',**self.pass_options()); self.assertFalse(self.started('medium'))
         self.release('small',r)
+        self.assertTrue(self.logs()[-1]['passed'])
         self.release('owner',p); self.await_(lambda:self.started('head'))
         self.assertFalse(self.started('medium')); self.release('head',q)
         self.await_(lambda:self.started('medium')); self.release('medium',medium)
@@ -362,5 +363,55 @@ while True: time.sleep(.1)
             self.release('c',r); self.release('b',q)
             for f in self.p.glob('*.start'): f.unlink()
             for f in self.p.glob('*.release'): f.unlink()
+
+    def logs(self):
+        return [json.loads(line) for line in (self.p/'log').read_text().splitlines() if line.startswith('{')]
+
+    def test_log_samples_note_and_optional_kernel_fields(self):
+        thermal=self.p/'sys/class/thermal/thermal_zone0'; thermal.mkdir(parents=True)
+        (thermal/'temp').write_text('40000\n')
+        p=self.start('a',HEAVY_SYSFS_ROOT=str(self.p/'sys'))
+        unit=self.entry(p).read_text().splitlines()[0].split()[8]
+        self.memory(120); (thermal/'temp').write_text('55500\n')
+        (self.app/(unit+'.scope')/'cpu.stat').write_text('throttled_usec 2500\n')
+        self.await_(lambda:any(x.read_text().startswith('120 55500 2500') for x in (self.p/'state').glob('*.metrics')))
+        self.memory(230); (thermal/'temp').write_text('35000\n')
+        self.release('a',p)
+        row=self.logs()[-1]
+        self.assertEqual((row['min_avail_mb'],row['max_temp_c'],row['throttled_ms']),(120,55.5,2.5))
+        self.assertEqual((row['kind'],row['repo'],row['reserve_mb'],row['passed']),('other',self.p.name,100,False))
+        self.assertIsNone(row['tree']); self.assertNotIn('cmd',row); self.assertNotIn('note',row)
+        r=self.run_heavy('bash','-c','printf \'{"checked":3}\\n\' > "$HEAVY_NOTE_FILE"; exit 23',HEAVY_SYSFS_ROOT=str(self.p/'missing'))
+        self.assertEqual(r.returncode,23,r.stderr)
+        row=self.logs()[-1]; self.assertEqual(row['note'],{'checked':3}); self.assertIsNone(row['max_temp_c']); self.assertIsNone(row['throttled_ms'])
+        for note in ['bad json','[]','{}\n{}']:
+            r=self.run_heavy('bash','-c','printf "%s" "$1" > "$HEAVY_NOTE_FILE"; exit 23','_',note)
+            self.assertEqual(r.returncode,23,r.stderr); self.assertNotIn('note',self.logs()[-1])
+
+    def test_tree_fingerprint_and_common_repo_for_worktrees(self):
+        repo=self.p/'project'; repo.mkdir()
+        def git(*args): return subprocess.check_output(['git','-C',str(repo),*args],env=self.env,stderr=subprocess.DEVNULL)
+        git('init','-q','-b','main'); (repo/'tracked').write_text('base\n'); git('add','.'); git('commit','-qm','initial')
+        def run(cwd=repo):
+            r=self.run_heavy('true',_cwd=cwd); self.assertEqual(r.returncode,0,r.stderr); return self.logs()[-1]
+        first=run(); self.assertRegex(first['tree'],r'^[a-f0-9]{12}$')
+        self.assertEqual(first['repo'],'project'); self.assertEqual(run()['tree'],first['tree'])
+        (repo/'tracked').write_text('changed\n'); changed=run()['tree']; self.assertNotEqual(changed,first['tree'])
+        (repo/'untracked').write_text('new'); untracked=run()['tree']; self.assertNotEqual(untracked,changed)
+        os.utime(repo/'untracked',ns=(1000000000,2000000000)); self.assertNotEqual(run()['tree'],untracked)
+        git('worktree','add','-q','-b','branch',str(self.p/'worktree'))
+        self.assertEqual(run(self.p/'worktree')['repo'],'project')
+        (repo/'tracked').write_text('different head\n'); git('add','.'); git('commit','-qm','next')
+        self.assertNotEqual(run()['tree'],first['tree'])
+
+    def test_classifier_policy_log_and_sensor_failure_preserve_status(self):
+        for kind,word in [('integration','integration'),('test','pytest'),('lint','lint'),('typecheck','tsc'),('install','ci'),('build','make'),('other','arbitrary')]:
+            r=self.run_heavy('true',word); self.assertEqual(r.returncode,0,r.stderr); self.assertEqual(self.logs()[-1]['kind'],kind)
+        r=self.run_heavy('true',**(self.learned()|self.policy(['kind=custom','repo=shared','reserve_mb=80','mem_max=90M'])))
+        self.assertEqual(r.returncode,0,r.stderr)
+        row=self.logs()[-1]; self.assertEqual((row['kind'],row['repo'],row['reserve_mb'],row['effective_cap_mb']),('custom','shared',80,90))
+        # Remove the sensor input only after the command has started.
+        r=self.run_heavy('bash','-c','printf "broken\\n" > "$HEAVY_MEMINFO"; exit 23')
+        self.assertEqual(r.returncode,23,r.stderr); self.assertEqual(self.logs()[-1]['rc'],23)
 
 if __name__=='__main__': unittest.main(verbosity=2)

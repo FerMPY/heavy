@@ -474,7 +474,7 @@ cleanup() {
   set +e
   [ "$mutex_open" = 0 ] || finish_entry
   [ -z "$sampler" ] || kill "$sampler" 2>/dev/null
-  [ -z "$peak_file" ] || ext rm -f -- "$peak_file" "$peak_file.tmp"
+  [ -z "$peak_file" ] || ext rm -f -- "$peak_file" "$peak_file.tmp" "$peak_file.metrics" "$peak_file.metrics.tmp" "$peak_file.note"
   [ -z "$policy_file" ] || ext rm -f -- "$policy_file"
   return 0
 }
@@ -776,11 +776,42 @@ else
 fi
 [ -z "$mode_message" ] || echo "heavy: $mode_message" >&2
 cap=$cap_mb
-if [ "$entry_unit" = none ]; then cap=none; else
-  peak_file=$(ext mktemp "$state/heavy-peak.XXXXXX") || { echo "heavy: cannot create peak sample in $state (${origins[state_dir]})" >&2; exit 64; }
-  ( while sleep 1; do cat "$cg/memory.peak" 2>/dev/null > "$peak_file.tmp" && mv -f "$peak_file.tmp" "$peak_file"; done ) 7>&- 8>&- 9>&- &
-  sampler=$!
+[ "$entry_unit" != none ] || cap=none
+peak_file=$(ext mktemp "$state/heavy-peak.XXXXXX") || { echo "heavy: cannot create peak sample in $state (${origins[state_dir]})" >&2; exit 64; }
+# Each run owns its samples and note. Failed reads leave the last good sample.
+sample_metrics() {
+  local minimum=$avail_start temperature=null throttled=null available raw file ignored
+  if [ -r "$peak_file.metrics" ]; then read -r minimum temperature throttled < "$peak_file.metrics" || true; fi
+  available=$(ext avail_mb) || available=$minimum
+  [ "$available" -ge "$minimum" ] || minimum=$available
+  for file in "${HEAVY_SYSFS_ROOT:-/sys}"/class/thermal/thermal_zone*/temp; do
+    raw=
+    IFS= read -r raw 2>/dev/null < "$file" || continue
+    [[ "$raw" =~ ^-?[0123456789]{1,9}$ ]] || continue
+    if [ "$temperature" = null ] || [ "$raw" -gt "$temperature" ]; then temperature=$raw; fi
+  done
+  raw=$(ext awk '$1=="throttled_usec" && $2 ~ /^[0123456789]+$/ {print $2; exit}' "$cg/cpu.stat" 2>/dev/null) || raw=
+  if [[ "$raw" =~ ^[0123456789]{1,15}$ ]]; then
+    if [ "$throttled" = null ] || [ "$raw" -gt "$throttled" ]; then throttled=$raw; fi
+  fi
+  printf '%s %s %s\n' "$minimum" "$temperature" "$throttled" > "$peak_file.metrics.tmp" && ext mv -f "$peak_file.metrics.tmp" "$peak_file.metrics"
+  if [ "$cap" != none ]; then ext cat "$cg/memory.peak" 2>/dev/null > "$peak_file.tmp" && ext mv -f "$peak_file.tmp" "$peak_file"; fi
+  return 0
+}
+sample_metrics
+( while sleep 1; do sample_metrics; done ) 7>&- 8>&- 9>&- &
+sampler=$!
+tree_json=null
+if [ -n "$common" ]; then
+  tree=$( {
+    ext git rev-parse --verify HEAD && ext git diff --no-ext-diff --binary HEAD -- &&
+    ext git ls-files --others --exclude-standard -z | while IFS= read -r -d '' file; do
+      printf '%s\0' "$file"
+      ext stat -c '%s %y' -- "$file" || exit 1
+    done
+  } 2>/dev/null | ext git hash-object --stdin) && tree_json=\"${tree:0:12}\"
 fi
+export HEAVY_NOTE_FILE=$peak_file.note
 start=$(ext date +%s)
 export HEAVY_RUN=$entry
 command_started=1
@@ -795,10 +826,11 @@ fi
 rc=$?
 end=$(ext date +%s)
 # Post-command failures cannot change the completed command's status.
+kill "$sampler" 2>/dev/null; wait "$sampler" 2>/dev/null; sampler=
+sample_metrics
 finish_entry
 peak_json=null
-if [ -n "$sampler" ]; then
-  kill "$sampler" 2>/dev/null; wait "$sampler" 2>/dev/null; sampler=
+if [ "$cap" != none ]; then
   peak_bytes=$(ext cat "$peak_file" 2>/dev/null)
   if [[ "$peak_bytes" =~ ^[0123456789]+$ ]] && [ "${#peak_bytes}" -le 18 ]; then peak_json=$((10#$peak_bytes / 1024 / 1024)); fi
 fi
@@ -806,14 +838,24 @@ if [ "$rc" = 137 ] && [ "$cap" != none ]; then
   if [ "$peak_json" = null ]; then peak_text='peak unknown'; else peak_text="peak $peak_json MB"; fi
   echo "heavy: killed at the $cap_mb MB cap ($peak_text)" >&2
 fi
+minimum=$avail_start temperature=null throttled=null
+read -r minimum temperature throttled 2>/dev/null < "$peak_file.metrics" || true
+note=$(ext jq -cs 'select(length==1 and (.[0]|type)=="object") | .[0]' "$HEAVY_NOTE_FILE" 2>/dev/null) || note=
+note=${note:-null}
 cmd_args=()
 [ "$log_commands" != true ] || cmd_args=(--arg cmd "$*")
 log_line=$(ext jq -nc --arg ts "$(ext date -u +%FT%TZ)" --arg cwd "$PWD" --arg prog "$prog" --argjson rc "$rc" \
   --argjson secs "$((end - start))" --argjson peak "$peak_json" --argjson avail "$avail_start" \
   --arg cap "$cap" --argjson cap_mb "$cap_mb" --argjson wait_secs "$wait_secs" --argjson runs "$runs_at_start" \
-  --argjson held "$held_mb_at_start" ${cmd_args[@]+"${cmd_args[@]}"} \
+  --argjson held "$held_mb_at_start" --arg kind "$kind" --arg repo "$repo" --argjson reserve "$run_reserve" \
+  --argjson passed "$passed" --argjson minimum "$minimum" --argjson temperature "$temperature" \
+  --argjson throttled "$throttled" --argjson tree "$tree_json" --argjson note "$note" ${cmd_args[@]+"${cmd_args[@]}"} \
   '{ts:$ts,cwd:$cwd,prog:$prog,rc:$rc,secs:$secs,peak_mb:$peak,avail_mb_at_start:$avail,cap:$cap,effective_cap_mb:$cap_mb,
-    wait_secs:$wait_secs,runs_at_start:$runs,held_mb_at_start:$held} +
+    wait_secs:$wait_secs,runs_at_start:$runs,held_mb_at_start:$held,
+    kind:$kind,repo:$repo,reserve_mb:$reserve,passed:$passed,min_avail_mb:$minimum,
+    max_temp_c:(if $temperature==null then null else $temperature/1000 end),
+    throttled_ms:(if $throttled==null then null else $throttled/1000 end),tree:$tree} +
+   (if $note==null then {} else {note:$note} end) +
    (if $ARGS.named | has("cmd") then {cmd:$ARGS.named.cmd} else {} end)' 2>/dev/null)
 log_ok=0
 if [ -n "$log_line" ] && {
