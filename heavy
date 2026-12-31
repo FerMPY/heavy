@@ -104,7 +104,7 @@ elif [ -f "$config_file" ] && [ -r "$config_file" ]; then
     if [[ "$line" != *=* ]]; then config_warn 'expected key = value'; continue; fi
     trim "${line%%=*}"; key=$trimmed
     case "$key" in
-      state_dir|lock|runlog|mem_max|min_avail_mb|reserve_mb|wait_max_s|log_commands|max_runs|admission|margin_mb|total_max|slice|policy) ;;
+      state_dir|lock|runlog|mem_max|min_avail_mb|reserve_mb|wait_max_s|log_commands|max_runs|admission|margin_mb|total_max|slice|policy|pass_max_mb|pass_wait_s) ;;
       *) config_warn "unknown key: $key"; continue ;;
     esac
     trim "${line#*=}"; value=$trimmed
@@ -166,9 +166,11 @@ setting margin_mb HEAVY_MARGIN_MB 4096
 setting total_max HEAVY_TOTAL_MAX "${total_mb}M"
 setting slice HEAVY_SLICE heavy.slice
 setting policy HEAVY_POLICY ""
+setting pass_max_mb HEAVY_PASS_MAX_MB 0
+setting pass_wait_s HEAVY_PASS_WAIT_S 300
 [ -z "${values[policy]}" ] || path_setting policy
 path_setting lock; path_setting runlog
-for key in min_avail_mb reserve_mb wait_max_s max_runs margin_mb; do
+for key in min_avail_mb reserve_mb wait_max_s max_runs margin_mb pass_max_mb pass_wait_s; do
   [[ "${values[$key]}" =~ ^(0|[123456789][0123456789]{0,9})$ ]] || invalid "$key" 'expected 0 or up to ten decimal digits without leading zeros'
 done
 [[ "${values[mem_max]}" =~ ^[123456789][0123456789]*[KMGTP]?$ ]] || invalid mem_max 'expected a positive integer with an optional K, M, G, T or P suffix (bare numbers are bytes)'
@@ -313,7 +315,7 @@ waited=0 ledger_busy=0
 arrival=$(ext date +%s)
 entry_slice=app.slice
 info=$(ext jq -nc --arg repo "$repo" --arg kind "$kind" '{repo:$repo,kind:$kind}' 2>/dev/null) || info='{}'
-pass_since=0 wait_reason=none
+pass_since=0 wait_reason=none passed=false
 declare -A orphaned=()
 # Parsed fields are kept separate from this arrival's admission result.
 parse_entry() {
@@ -327,17 +329,17 @@ parse_entry() {
   [[ "$e_unit" = none || "$e_unit" =~ ^heavy-[123456789][0123456789]*-[0123456789]+$ ]] || return 1
   [[ "$e_state" != waiting || "$e_cap" = 0 ]] || return 1
   e_admission=full e_reserve=$e_cap e_slice=app.slice e_arrival=0 e_since=0 e_reason=unknown
-  e_requested=$e_cap e_min=0 e_margin=4096 e_free=0 e_info='{}'
+  e_requested=$e_cap e_min=0 e_margin=4096 e_free=0 e_info='{}' e_passmax=0 e_passwait=0
   e_keys=()
   local line ignored meta_version
   {
     IFS= read -r ignored
     IFS= read -r line || true
     if [[ "$line" == 'heavy-meta '* ]]; then
-      read -r ignored meta_version e_admission e_reserve e_slice e_arrival e_since e_reason e_requested e_min e_margin e_free extra <<< "$line"
+      read -r ignored meta_version e_admission e_reserve e_slice e_arrival e_since e_reason e_requested e_min e_margin e_free e_passmax e_passwait extra <<< "$line"
       [[ "$meta_version" = 1 && -z "$extra" && ( "$e_admission" = full || "$e_admission" = learned ) ]] || return 1
       [[ "$e_slice" =~ ^[abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-]+\.slice$ ]] || return 1
-      for ignored in "$e_reserve" "$e_arrival" "$e_since" "$e_requested" "$e_min" "$e_margin" "$e_free"; do
+      for ignored in "$e_reserve" "$e_arrival" "$e_since" "$e_requested" "$e_min" "$e_margin" "$e_free" "$e_passmax" "$e_passwait"; do
         [[ "$ignored" =~ ^(0|[123456789][0123456789]{0,17})$ ]] || return 1
       done
       IFS= read -r line || return 1
@@ -353,9 +355,9 @@ parse_entry() {
 write_entry() {
   # Version 1's first line is intentionally unchanged: old heavy reserves the cap.
   printf 'heavy-run 1 %s %s %s %s %s %s %s\n' "$ticket" "$$" "$1" "$mode" "$2" "$MAX_RUNS" "$entry_unit" > "$entry"
-  printf 'heavy-meta 1 %s %s %s %s %s %s %s %s %s %s\nheavy-info %s\n' \
+  printf 'heavy-meta 1 %s %s %s %s %s %s %s %s %s %s %s %s\nheavy-info %s\n' \
     "$admission" "$run_reserve" "$entry_slice" "$arrival" "$pass_since" "$wait_reason" "$((max_bytes / 1048576))" \
-    "$MIN_AVAIL_MB" "${values[margin_mb]}" "$RESERVE_MB" "$info" >> "$entry"
+    "$MIN_AVAIL_MB" "${values[margin_mb]}" "$RESERVE_MB" "${values[pass_max_mb]}" "${values[pass_wait_s]}" "$info" >> "$entry"
   local key
   for key in "${keys[@]}"; do printf 'heavy-key %s\n' "$key" >> "$entry"; done
   printf '%s\n' "$holder_line" >> "$entry"
@@ -572,79 +574,125 @@ done
 entry=$LEDGER/$ticket-$$-${unit##*-}-$RANDOM.run
 { exec 7>"$entry"; } && flock -n 7 && write_entry waiting 0 || { echo 'heavy: cannot create run entry' >&2; exit 75; }
 flock -u 8
+# Evaluate one waiting entry against the running snapshot, without queue priority.
+# Callers hold the ledger mutex; passers re-evaluate the head from this same snapshot.
+evaluate_candidate() {
+  candidate_reason= candidate_message=
+  candidate_cap=$e_requested candidate_need=$e_min
+  local limit=$count_limit key other_key conflict=0
+  if [ "$e_limit" != 0 ] && { [ "$limit" = 0 ] || [ "$e_limit" -lt "$limit" ]; }; then limit=$e_limit; fi
+  if [ "$e_requested" = 0 ]; then candidate_reason=legacy; return; fi
+  if { [ "$e_mode" = exclusive ] && [ "$n" -gt 0 ]; } || [ "$exclusive" = 1 ]; then
+    candidate_reason=lock
+  elif [ "$e_mode" = budget ] && [ "$limit" != 0 ] && [ "$((n + 1))" -gt "$limit" ]; then
+    candidate_reason=slot; candidate_message="waiting for a run slot: $n running, max_runs $limit"
+  else
+    if [ "$e_admission" = learned ]; then
+      [ "$reservers" = 0 ] || candidate_need=$((e_reserve + e_margin))
+    elif [ "$reservers" = 0 ]; then
+      [ "$candidate_cap" -le "$((effective - e_free))" ] || candidate_cap=$((effective - e_free))
+    else
+      [ "$candidate_need" -ge "$((candidate_cap + e_free))" ] || candidate_need=$((candidate_cap + e_free))
+    fi
+    if [ "$effective" -lt "$candidate_need" ] || [ "$candidate_cap" -le 0 ]; then
+      if [ "$reservers" = 0 ]; then
+        candidate_reason=solo_memory; candidate_message="$avail_start MB available, waiting for $e_min"
+      else
+        candidate_reason=memory; candidate_message="waiting for memory: $effective of $candidate_need MB free ($avail_start MB available, $held MB held by $reservers other run(s))"
+      fi
+    else
+      for key in "${e_keys[@]}"; do
+        for other_key in "${running_keys[@]}"; do [ "$key" != "$other_key" ] || conflict=1; done
+      done
+      if [ "$conflict" = 1 ]; then candidate_reason=key; candidate_message='waiting for an exclusive key'; fi
+    fi
+  fi
+}
 last_reason= next_message=0
 while :; do
   take_mutex
   sweep
   parse_entry "$entry" || { echo 'heavy: own run entry is corrupt' >&2; exit 75; }
-  n=0 held=0 reservers=0 older=0 exclusive=0 count_limit=$MAX_RUNS
-  orphan_units= orphan_exclusive= key_conflict=0
+  n=0 held=0 reservers=0 older=0 exclusive=0 count_limit=0
+  orphan_units= orphan_exclusive=
+  running_keys=() waiting_paths=() waiting_tickets=()
   for path in "$LEDGER"/*.run; do
-    [ "$path" != "$entry" ] || continue
     if ! parse_entry "$path"; then n=$((n + 1)); exclusive=1; continue; fi
     if [ "$e_state" = waiting ]; then
-      [ "$e_ticket" -ge "$ticket" ] || older=$((older + 1))
+      # Ticket order cannot use filename order (10 sorts before 2).
+      i=${#waiting_paths[@]}
+      while [ "$i" -gt 0 ] && [ "${waiting_tickets[$((i - 1))]}" -gt "$e_ticket" ]; do
+        waiting_paths[$i]=${waiting_paths[$((i - 1))]}; waiting_tickets[$i]=${waiting_tickets[$((i - 1))]}; i=$((i - 1))
+      done
+      waiting_paths[$i]=$path; waiting_tickets[$i]=$e_ticket
     elif [ "$e_state" = running ]; then
       n=$((n + 1)); [ "$e_mode" != exclusive ] || exclusive=1
-      for key in "${keys[@]}"; do
-        for other_key in "${e_keys[@]}"; do [ "$key" != "$other_key" ] || key_conflict=1; done
-      done
+      running_keys+=("${e_keys[@]}")
       if [ -n "${orphaned[$path]:-}" ]; then
         orphan_units+="${orphan_units:+, }$e_unit.scope"
         [ "$e_mode" != exclusive ] || orphan_exclusive+="${orphan_exclusive:+, }$e_unit.scope"
       fi
       if [ "$e_limit" != 0 ] && { [ "$count_limit" = 0 ] || [ "$e_limit" -lt "$count_limit" ]; }; then count_limit=$e_limit; fi
-    fi
-    if [ "$e_state" = running ] && [ "$e_unit" != none ]; then
-      debit=$e_cap
-      if [ "$e_admission" = learned ]; then
-        anon=$(ext awk '$1=="anon" && $2 ~ /^[0123456789]+$/ {printf "%.0f", int($2/1048576); found=1; exit} END {if (!found) print 0}' "$(slice_path "$e_slice")/$e_unit.scope/memory.stat" 2>/dev/null) || anon=0
-        debit=$((e_reserve > anon ? e_reserve - anon : 0))
+      if [ "$e_unit" != none ]; then
+        debit=$e_cap
+        if [ "$e_admission" = learned ]; then
+          anon=$(ext awk '$1=="anon" && $2 ~ /^[0123456789]+$/ {printf "%.0f", int($2/1048576); found=1; exit} END {if (!found) print 0}' "$(slice_path "$e_slice")/$e_unit.scope/memory.stat" 2>/dev/null) || anon=0
+          debit=$((e_reserve > anon ? e_reserve - anon : 0))
+        fi
+        held=$((held + debit)); reservers=$((reservers + 1))
       fi
-      held=$((held + debit)); reservers=$((reservers + 1))
     fi
   done
   avail_start=$(ext avail_mb) || { echo "heavy: invalid MemAvailable in $meminfo (HEAVY_MEMINFO)" >&2; exit 64; }
-  effective=$((avail_start - held)); need=$MIN_AVAIL_MB
-  cap_mb=$((max_bytes / 1024 / 1024))
-  reason= message=
+  effective=$((avail_start - held))
+  now=$(ext date +%s)
+  head= head_reason= head_since=0 earlier_passer=0
+  for path in "${waiting_paths[@]}"; do
+    [ "$path" != "$entry" ] || break
+    parse_entry "$path" || continue
+    evaluate_candidate
+    # A waiter blocked solely by a key lends no queue priority to that key.
+    [ "$candidate_reason" != key ] || continue
+    older=$((older + 1))
+    if [ -z "$head" ]; then
+      head=$path head_reason=$candidate_reason head_since=$e_since
+    elif [ -z "$candidate_reason" ] && [ "$e_passmax" -gt 0 ] && [ "$e_reserve" -le "$e_passmax" ] &&
+         [ "$head_since" -gt 0 ] && [ "$now" -lt "$((head_since + e_passwait))" ]; then
+      earlier_passer=1
+    fi
+  done
+  parse_entry "$entry" || { echo 'heavy: own run entry is corrupt' >&2; exit 75; }
+  evaluate_candidate
+  reason=$candidate_reason message=$candidate_message cap_mb=$candidate_cap need=$candidate_need
   if [ "$older" -gt 0 ]; then
-    reason=line; message="waiting in line behind $older earlier run(s)"
-  elif [ "$key_conflict" = 1 ]; then reason=key; message='waiting for an exclusive key'
-  elif { [ "$mode" = exclusive ] && [ "$n" -gt 0 ]; } || [ "$exclusive" = 1 ]; then reason=lock
-  elif [ "$mode" = budget ] && [ "$count_limit" != 0 ] && [ "$((n + 1))" -gt "$count_limit" ]; then
-    reason=slot; message="waiting for a run slot: $n running, max_runs $count_limit"
+    can_pass=0
+    case "$head_reason" in
+      memory|solo_memory)
+        if [ -z "$reason" ] && [ "${values[pass_max_mb]}" -gt 0 ] && [ "$run_reserve" -le "${values[pass_max_mb]}" ] &&
+           [ "$head_since" -gt 0 ] && [ "$now" -lt "$((head_since + values[pass_wait_s]))" ] && [ "$earlier_passer" = 0 ]; then can_pass=1; fi
+        ;;
+    esac
+    if [ "$can_pass" = 1 ]; then passed=true
+    else reason=line; message="waiting in line behind $older earlier run(s)"; fi
   else
-    if [ "$admission" = learned ]; then
-      if [ "$reservers" != 0 ]; then need=$((run_reserve + values[margin_mb])); fi
-    elif [ "$reservers" = 0 ]; then
-      room=$((effective - RESERVE_MB)); [ "$cap_mb" -le "$room" ] || cap_mb=$room
-      if [ "$effective" -ge "$MIN_AVAIL_MB" ] && [ "$cap_mb" -le 0 ] && [ "$reservers" = 0 ]; then
-        echo 'heavy: no RAM left after reserve' >&2; exit 75
-      fi
-    else
-      [ "$need" -ge "$((cap_mb + RESERVE_MB))" ] || need=$((cap_mb + RESERVE_MB))
-    fi
-    if [ "$effective" -lt "$need" ] || [ "$cap_mb" -le 0 ]; then
-      if [ "$reservers" = 0 ]; then
-        reason=solo_memory; message="$avail_start MB available, waiting for $MIN_AVAIL_MB"
-      else
-        reason=memory; message="waiting for memory: $effective of $need MB free ($avail_start MB available, $held MB held by $reservers other run(s))"
-      fi
-    else
-      lock_mode=-s; [ "$mode" != exclusive ] || lock_mode=-x
-      if flock "$lock_mode" -n 9; then
-        running=1
-        [ "$admission" != full ] || run_reserve=$cap_mb
-        holder_line="pid $$ since $(ext date -u +%FT%TZ) in $PWD: $holder_prog"
-        write_entry running "$cap_mb" || { echo 'heavy: cannot update run entry' >&2; exit 75; }
-        rewrite_holder
-        runs_at_start=$n held_mb_at_start=$held wait_secs=$waited
-        cg=$(slice_path "$entry_slice")/$unit.scope
-        flock -u 8
-        break
-      else reason=lock; fi
-    fi
+    case "$reason" in memory|solo_memory) [ "$pass_since" != 0 ] || pass_since=$now ;; esac
+  fi
+  if [ -z "$reason" ]; then
+    lock_mode=-s; [ "$mode" != exclusive ] || lock_mode=-x
+    if flock "$lock_mode" -n 9; then
+      running=1 wait_reason=none
+      [ "$admission" != full ] || run_reserve=$cap_mb
+      holder_line="pid $$ since $(ext date -u +%FT%TZ) in $PWD: $holder_prog"
+      write_entry running "$cap_mb" || { echo 'heavy: cannot update run entry' >&2; exit 75; }
+      rewrite_holder
+      runs_at_start=$n held_mb_at_start=$held wait_secs=$waited
+      cg=$(slice_path "$entry_slice")/$unit.scope
+      flock -u 8
+      break
+    else reason=lock; passed=false; fi
+  elif [ "$older" = 0 ] && [ "$admission" = full ] && [ "$reservers" = 0 ] &&
+       [ "$effective" -ge "$MIN_AVAIL_MB" ] && [ "$cap_mb" -le 0 ]; then
+    echo 'heavy: no RAM left after reserve' >&2; exit 75
   fi
   if [ "$reason" = lock ]; then message="waiting for the lock, held by: $(ext cat "$HOLDER" 2>/dev/null || echo unknown)"; fi
   suffix=

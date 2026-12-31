@@ -228,4 +228,77 @@ sys.exit(int(os.environ.get('POLICY_RC','0')))
         self.release('a',p)
         r=self.start('d',**self.policy(['key='+key])); self.release('d',r)
 
+    def test_key_waiter_does_not_block_disjoint_work(self):
+        p=self.start('a',**self.policy(['key=db']))
+        q=self.launch('b',**self.policy(['key=db'])); self.waiting('b',q,'exclusive key')
+        r=self.start('c',**self.policy(['key=port'])); self.release('c',r)
+        self.release('a',p); self.await_(lambda:self.started('b')); self.release('b',q)
+
+    def test_orphan_keeps_keys_until_scope_empties(self):
+        p=self.start('a',**self.policy(['key=db']))
+        entry=self.entry(p); unit=entry.read_text().splitlines()[0].split()[8]
+        os.kill(p.pid,signal.SIGKILL); self.assertEqual(p.wait(timeout=3),-signal.SIGKILL)
+        q=self.launch('b',**self.policy(['key=db'])); self.waiting('b',q,'exclusive key')
+        self.assertTrue(entry.exists())
+        (self.p/'a.release').touch()
+        self.await_(lambda:'populated 0' in (self.app/(unit+'.scope')/'cgroup.events').read_text())
+        self.await_(lambda:self.started('b')); self.release('b',q)
+
+    def pass_options(self, limit=40, wait=300):
+        return dict(HEAVY_PASS_MAX_MB=str(limit),HEAVY_PASS_WAIT_S=str(wait))
+
+    def blocked_head(self, **extra):
+        p=self.start('owner',**extra)
+        q=self.launch('head',HEAVY_MEM_MAX='300M'); self.waiting('head',q,'waiting for memory')
+        return p,q
+
+    def test_passing_allowed_and_oversize_fifo(self):
+        p,q=self.blocked_head()
+        medium=self.launch('medium',HEAVY_MEM_MAX='80M',**self.pass_options()); self.waiting('medium',medium,'waiting in line')
+        r=self.start('small',HEAVY_MEM_MAX='30M',**self.pass_options()); self.assertFalse(self.started('medium'))
+        self.release('small',r)
+        self.release('owner',p); self.await_(lambda:self.started('head'))
+        self.assertFalse(self.started('medium')); self.release('head',q)
+        self.await_(lambda:self.started('medium')); self.release('medium',medium)
+
+    def test_passing_deadline_expires_from_head_first_memory_wait(self):
+        p,q=self.blocked_head()
+        # A zero-second window is closed even while a small job fits.
+        r=self.launch('small',HEAVY_MEM_MAX='30M',**self.pass_options(wait=0)); self.waiting('small',r,'waiting in line')
+        self.release('owner',p); self.await_(lambda:self.started('head')); self.assertFalse(self.started('small'))
+        self.release('head',q); self.await_(lambda:self.started('small')); self.release('small',r)
+
+    def test_passer_rechecks_head_that_now_fits(self):
+        p,q=self.blocked_head()
+        os.kill(q.pid,signal.SIGSTOP)
+        self.memory(1000)
+        r=self.launch('small',HEAVY_MEM_MAX='30M',**self.pass_options()); self.waiting('small',r,'waiting in line')
+        os.kill(q.pid,signal.SIGCONT); self.await_(lambda:self.started('head'))
+        self.await_(lambda:self.started('small')); self.release('small',r); self.release('head',q); self.release('owner',p)
+
+    def test_dead_head_does_not_lend_permission_to_slot_waiter(self):
+        p,q=self.blocked_head()
+        next_=self.launch('next',HEAVY_MAX_RUNS='1'); self.waiting('next',next_,'waiting in line')
+        os.kill(q.pid,signal.SIGKILL); q.wait(timeout=3)
+        r=self.launch('small',HEAVY_MEM_MAX='30M',**self.pass_options()); self.waiting('small',r,'waiting in line')
+        self.assertFalse(self.started('next'))
+        self.release('owner',p); self.await_(lambda:self.started('next')); self.assertFalse(self.started('small'))
+        self.release('next',next_); self.await_(lambda:self.started('small')); self.release('small',r)
+
+    def test_passers_racing_one_slot(self):
+        p,q=self.blocked_head(HEAVY_MAX_RUNS='2')
+        contenders=[self.launch('s'+str(i),HEAVY_MEM_MAX='30M',**self.pass_options()) for i in range(5)]
+        self.await_(lambda:any(self.started('s'+str(i)) for i in range(5)))
+        # All contenders have made an admission attempt under the mutex.
+        self.await_(lambda:all(proc.poll() is not None or any(text.splitlines()[0].split()[3]==str(proc.pid) and text.splitlines()[1].split()[7]!='none' for _,text in self.entries()) or self.started('s'+str(i)) for i,proc in enumerate(contenders)))
+        self.assertEqual(sum(self.started('s'+str(i)) for i in range(5)),1)
+
+    def test_passers_racing_same_memory(self):
+        self.memory(190)
+        p,q=self.blocked_head()
+        contenders=[self.launch('s'+str(i),HEAVY_MEM_MAX='60M',**self.pass_options(limit=60)) for i in range(5)]
+        self.await_(lambda:any(self.started('s'+str(i)) for i in range(5)))
+        self.await_(lambda:all(any(text.splitlines()[0].split()[3]==str(proc.pid) and text.splitlines()[1].split()[7]!='none' for _,text in self.entries()) or self.started('s'+str(i)) for i,proc in enumerate(contenders)))
+        self.assertEqual(sum(self.started('s'+str(i)) for i in range(5)),1)
+
 if __name__=='__main__': unittest.main(verbosity=2)
