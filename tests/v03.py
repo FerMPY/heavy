@@ -1,0 +1,172 @@
+"""Exercise the copied standalone wrapper with real flock and private fake cgroups."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+import unittest
+
+ROOT = Path(os.environ['TEST_ROOT'])
+HEAVY = ROOT / 'heavy'
+
+SYSTEMD = r'''#!/usr/bin/env python3
+import os, pathlib, subprocess, sys, time
+for fd in (7,8,9):
+    assert not pathlib.Path('/proc/self/fd/'+str(fd)).exists(), 'coordination fd leaked'
+a=sys.argv[1:]; unit=next(x.split('=',1)[1] for x in a if x.startswith('--unit='))
+cmd=a[a.index('--')+1:]
+if unit.endswith('-probe'): sys.exit(subprocess.call(cmd))
+base=pathlib.Path(os.environ['TEST_USER_CG'])
+sl=next((x.split('=',1)[1] for x in a if x.startswith('--slice=')), 'app.slice')
+prefix=[]
+for part in sl[:-6].split('-'):
+    prefix.append(part); base=base/('-'.join(prefix)+'.slice')
+cg=base/(unit+'.scope'); cg.mkdir(parents=True)
+(cg/'cgroup.events').write_text('populated 1\n')
+(cg/'memory.stat').write_text('anon '+os.environ.get('TEST_ANON_BYTES','0')+'\n')
+(cg/'memory.peak').write_text('5242880\n')
+with open(os.environ['SYSTEMD_CALLS'],'a') as f: f.write(json_line if False else ' '.join(a)+'\n')
+rc=subprocess.call(cmd)
+if os.environ.get('TEST_LINGER') != '1':
+    (cg/'cgroup.events').write_text('populated 0\n')
+sys.exit(rc)
+'''
+SYSTEMCTL = r'''#!/usr/bin/env python3
+import os, sys
+with open(os.environ['SYSTEMCTL_CALLS'],'a') as f: f.write(' '.join(sys.argv[1:])+'\n')
+sys.exit(int(os.environ.get('TEST_SLICE_FAIL','0')))
+'''
+COMMAND = r'''import os, pathlib, sys, time
+p=pathlib.Path(sys.argv[1]); p.with_suffix('.start').touch()
+while not p.with_suffix('.release').exists(): time.sleep(.02)
+sys.exit(int(os.environ.get('TEST_RC','0')))
+'''
+
+class Scheduler(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir=os.environ['TEST_TMP'])
+        self.p = Path(self.tmp.name)
+        self.env = dict(os.environ)
+        self.env.update(HEAVY_SKIP_SYSTEMD='0', HEAVY_MEM_MAX='100M', HEAVY_RESERVE_MB='20',
+                        HEAVY_MIN_AVAIL_MB='0', HEAVY_MAX_RUNS='0', HEAVY_WAIT_MAX_S='12',
+                        HEAVY_LOCK=str(self.p/'lock'), HEAVY_STATE_DIR=str(self.p/'state'),
+                        HEAVY_RUNLOG=str(self.p/'log'), HEAVY_MEMINFO=str(self.p/'meminfo'),
+                        HEAVY_CONFIG='/dev/null', HEAVY_CGROUP_ROOT=str(self.p/'cg'),
+                        SYSTEMD_CALLS=str(self.p/'systemd.calls'), SYSTEMCTL_CALLS=str(self.p/'systemctl.calls'))
+        self.user = self.p/'cg/user.slice'/f'user-{os.getuid()}.slice'/f'user@{os.getuid()}.service'
+        self.app = self.user/'app.slice'; self.app.mkdir(parents=True)
+        (self.app/'cgroup.controllers').write_text('cpu memory io\n')
+        self.env['TEST_USER_CG'] = str(self.user)
+        self.bin=self.p/'bin'; self.bin.mkdir()
+        for name, src in [('systemd-run',SYSTEMD),('systemctl',SYSTEMCTL)]:
+            path=self.bin/name; path.write_text(src); path.chmod(0o755)
+        self.env['PATH']=str(self.bin)+':'+self.env['PATH']
+        self.jobs=[]; self.handles=[]; self.memory(240)
+
+    def tearDown(self):
+        for proc in self.jobs:
+            try: os.killpg(proc.pid,signal.SIGTERM)
+            except ProcessLookupError: pass
+        for proc in self.jobs:
+            try: proc.wait(timeout=3)
+            except subprocess.TimeoutExpired: os.killpg(proc.pid,signal.SIGKILL); proc.wait()
+        for f in self.handles: f.close()
+        self.tmp.cleanup()
+
+    def memory(self, avail, total=65536):
+        # Rename prevents a reader seeing an empty/truncated fixture during a race.
+        p=self.p/'meminfo.new'; p.write_text(f'MemTotal: {total*1024} kB\nMemAvailable: {avail*1024} kB\n'); p.replace(self.p/'meminfo')
+
+    def run_heavy(self, *cmd, **extra):
+        env=self.env|extra
+        return subprocess.run([str(HEAVY),*cmd],env=env,cwd=self.p,text=True,capture_output=True,timeout=20)
+
+    def launch(self, name, *, heavy=HEAVY, cmd=None, **extra):
+        err=open(self.p/(name+'.err'),'w'); self.handles.append(err)
+        proc=subprocess.Popen([str(heavy),*(cmd or ['python3','-c',COMMAND,str(self.p/name)])],
+                              env=self.env|extra,cwd=self.p,stdout=subprocess.DEVNULL,stderr=err,start_new_session=True)
+        self.jobs.append(proc); return proc
+
+    def await_(self, predicate, timeout=8):
+        end=time.monotonic()+timeout
+        while time.monotonic()<end:
+            if predicate(): return
+            time.sleep(.02)
+        errors='\n'.join(p.read_text() for p in self.p.glob('*.err'))
+        self.fail('barrier timed out\n'+errors)
+
+    def started(self, name): return (self.p/(name+'.start')).exists()
+    def start(self, name, **extra):
+        proc=self.launch(name,**extra); self.await_(lambda:self.started(name)); return proc
+    def release(self, name, proc, rc=0):
+        (self.p/(name+'.release')).touch(); self.assertEqual(proc.wait(timeout=15),rc)
+    def entries(self):
+        ledger=self.p/'lock.runs'
+        if not (ledger/'lock').exists(): return []
+        with (ledger/'lock').open() as f:
+            fcntl.flock(f,fcntl.LOCK_EX)
+            return [(p,p.read_text()) for p in ledger.glob('*.run')]
+    def entry(self, proc):
+        return next((p for p,text in self.entries() if text.splitlines()[0].split()[3]==str(proc.pid)),None)
+    def waiting(self, name, proc, reason):
+        self.await_(lambda: any(text.splitlines()[0].split()[3]==str(proc.pid) and ' waiting ' in text.splitlines()[0] for p,text in self.entries()) and reason in (self.p/(name+'.err')).read_text())
+        self.assertFalse(self.started(name))
+    def reserve(self, proc): return int(self.entry(proc).read_text().splitlines()[1].split()[3])
+    def learned(self, **extra): return dict(HEAVY_ADMISSION='learned',HEAVY_MARGIN_MB='40',**extra)
+
+    def history(self, peaks):
+        with (self.p/'log').open('w') as f:
+            for peak,secs in peaks:
+                f.write(json.dumps(dict(repo=self.p.name,kind='other',secs=secs,peak_mb=peak))+'\n')
+            f.write('bad json\nnull\n')
+
+    def test_learned_percentile_and_short_history(self):
+        self.memory(50000)
+        self.history([(n,2) for n in [1000,2000,3000,4000,5000]]+[(99999,1)]*10)
+        p=self.start('a',**self.learned(HEAVY_MEM_MAX='12000M'))
+        self.assertEqual(self.reserve(p),4400)
+        calls=(self.p/'systemd.calls').read_text(); self.assertIn('MemoryMax=12000M',calls); self.assertIn('--slice=heavy.slice',calls)
+        self.assertIn('--runtime heavy.slice MemoryMax=65496M',(self.p/'systemctl.calls').read_text())
+        self.release('a',p)
+
+    def test_learned_clamps_thin_and_last_60(self):
+        self.memory(50000)
+        for peaks,cap,want in [([(2,2)]*5,12000,2048), ([(20000,2)]*5,3000,3000),
+                               ([(100,2)]*4,12000,8192), ([],100,100),
+                               ([(40000,2)]*60+[(3000,2)]*60,12000,3300)]:
+            self.history(peaks)
+            p=self.start('a',**self.learned(HEAVY_MEM_MAX=f'{cap}M'))
+            self.assertEqual(self.reserve(p),want); self.release('a',p)
+            (self.p/'a.start').unlink(); (self.p/'a.release').unlink()
+
+    def test_unused_reserve_and_missing_anon(self):
+        self.memory(240)
+        p=self.start('a',**self.learned(HEAVY_RUN_RESERVE_MB='100'),TEST_ANON_BYTES=str(50*1048576))
+        q=self.start('b',**self.learned(HEAVY_RUN_RESERVE_MB='150'))
+        self.release('b',q)
+        # No usage credit when stat cannot be read.
+        scope=next((self.user/'heavy.slice').glob('*.scope')); (scope/'memory.stat').unlink()
+        q=self.launch('c',**self.learned(HEAVY_RUN_RESERVE_MB='150')); self.waiting('c',q,'waiting for memory')
+        self.release('a',p); self.await_(lambda:self.started('c')); self.release('c',q)
+
+    def test_mixed_reservations_both_orders(self):
+        for first,second in [(self.learned(HEAVY_RUN_RESERVE_MB='200'),{}),({},self.learned(HEAVY_RUN_RESERVE_MB='110'))]:
+            p=self.start('a',**first)
+            q=self.launch('b',**second); self.waiting('b',q,'waiting for memory')
+            self.release('a',p); self.await_(lambda:self.started('b')); self.release('b',q)
+            for f in self.p.glob('*.start'): f.unlink()
+            for f in self.p.glob('*.release'): f.unlink()
+
+    def test_slice_failure_uses_full_cap(self):
+        self.memory(219)
+        p=self.start('a',**self.learned(HEAVY_RUN_RESERVE_MB='1'),TEST_SLICE_FAIL='1')
+        self.assertIn('falling back to full',(self.p/'a.err').read_text())
+        self.assertEqual(self.reserve(p),100)
+        q=self.launch('b'); self.waiting('b',q,'waiting for memory')
+        self.release('a',p); self.await_(lambda:self.started('b')); self.release('b',q)
+
+if __name__=='__main__': unittest.main(verbosity=2)
