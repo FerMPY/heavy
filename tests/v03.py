@@ -504,6 +504,14 @@ sys.exit(int(os.environ.get('POLICY_RC','0')))
         self.await_(lambda: self.started('medium'))
         self.release('medium', medium)
 
+    def test_head_can_disable_passing(self):
+        self.start('owner')
+        q = self.launch('head', HEAVY_MEM_MAX='300M', **self.pass_options(wait=0))
+        self.waiting('head', q, 'waiting for memory')
+        r = self.run_heavy('true', HEAVY_MEM_MAX='30M', HEAVY_WAIT_MAX_S='0', **self.pass_options())
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertIn('waiting in line', r.stderr)
+
     def test_passing_deadline_expires_from_head_first_memory_wait(self):
         p = self.start('owner')
         q = self.launch('head', HEAVY_MEM_MAX='300M', **self.pass_options(wait=1))
@@ -746,6 +754,15 @@ while True: time.sleep(.1)
         self.memory(120)
         (thermal / 'temp').write_text('55500\n')
         (throttle / 'core_throttle_total_time_ms').write_text('125\n')
+        # The memory sample updates every second. Heat stays at its initial
+        # reading until the tenth tick.
+        self.await_(
+            lambda: any(x.read_text().startswith('120 ') for x in (self.p / 'state').rglob('*.metrics')),
+            timeout=4,
+        )
+        self.assertTrue(
+            any(x.read_text().startswith('120 40000 0') for x in (self.p / 'state').rglob('*.metrics'))
+        )
         self.await_(
             lambda: any(
                 x.read_text().startswith('120 55500 25') for x in (self.p / 'state').rglob('*.metrics')
@@ -1182,6 +1199,7 @@ with open(os.environ['HEAVY_NOTE_FILE'],'w') as f:
 
         src = HEAVY.read_text()
         names = set(re.findall(r'(?m)(?:^|[\s;({])([a-zA-Z_]\w*)(?:\[.*?\])?\+?=', src))
+        names.update(re.findall(r'\bfor ([a-zA-Z_]\w*) in ', src))
         for line in src.splitlines():
             if 'read -r ' in line:
                 names.update(re.findall(r'\b[a-z_]\w*\b', line.split('read -r ', 1)[1].split('<')[0]))
@@ -1387,6 +1405,32 @@ exec "{shutil.which('git')}" "$@"''',
             self.assertEqual(leaks, [])
         self.assertEqual(p.wait(timeout=6), 0)
         self.assertIsNone(self.logs()[-1]['tree'])
+
+    def test_summary_discards_large_unrelated_fields(self):
+        import resource
+
+        with (self.p / 'log').open('w') as out:
+            row = (
+                json.dumps(dict(ts='2000-01-01T00:00:00Z', kind='build', rc=0, secs=3, cmd='a' * 65536))
+                + '\n'
+            )
+            for _ in range(600):
+                out.write(row)
+
+        def limit_address_space():
+            resource.setrlimit(resource.RLIMIT_AS, (32 * 1024**2, 32 * 1024**2))
+
+        r = subprocess.run(
+            [HEAVY, '--summary', '0', '--json'],
+            env=self.env,
+            cwd=self.p,
+            capture_output=True,
+            text=True,
+            preexec_fn=limit_address_space,
+            timeout=15,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)['kinds'][0]['runs'], 600)
 
     def test_classifier_and_summary_identity(self):
         for script, kind in [('integration-utils', 'build'), ('test:integration', 'integration')]:

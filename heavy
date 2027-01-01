@@ -283,7 +283,6 @@ fi
 LOCK=${values[lock]}; RUNLOG=${values[runlog]}
 MIN_AVAIL_MB=${values[min_avail_mb]}; RESERVE_MB=${values[reserve_mb]}; WAIT_MAX_S=${values[wait_max_s]}
 [ "$MIN_AVAIL_MB" -lt "$total_mb" ] || invalid min_avail_mb "must be below MemTotal ($total_mb MB) and can never be met"
-HOLDER=$LOCK.holder
 export NODE_OPTIONS="${NODE_OPTIONS---max-old-space-size=8192}"
 [[ -d "$state" ]] || mkdir -p -- "$state" 2>/dev/null || :
 [[ -d "${LOCK%/*}/" ]] || mkdir -p -- "${LOCK%/*}/" || { echo 'heavy: cannot create lock directory' >&2; exit 64; }
@@ -540,14 +539,10 @@ slice_path() {
 }
 scope_live() {
   # The directory can outlast its last process; this flag includes sub-cgroups.
-  local events line
-  events="$(slice_path "${2:-app.slice}")/$1.scope/cgroup.events"
-  [ -r "$events" ] || return 1
-  {
-    while IFS= read -r line || [ -n "$line" ]; do
-      [ "$line" != 'populated 1' ] || return 0
-    done < "$events"
-  } 2>/dev/null
+  local line
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ "$line" != 'populated 1' ] || return 0
+  done 2>/dev/null < "$(slice_path "${2:-app.slice}")/$1.scope/cgroup.events"
   return 1
 }
 # Insert into the caller's ticket-ordered arrays. Paths may contain newlines.
@@ -623,20 +618,17 @@ finish_entry() {
   if [ "$command_started" = 1 ] && [ "$entry_unit" != none ] && scope_live "$entry_unit" "$entry_slice"; then
     echo "heavy: processes from this run are still running in $entry_unit.scope; they keep its $cap_mb MB cap but no longer reserve memory" >&2
   fi
+  local locked=0
   local -a mutex_wait=(-w 10)
   [ "$ledger_busy" = 0 ] || mutex_wait=(-n)
-  if flock "${mutex_wait[@]}" 8; then
-    ext rm -f -- "$entry" || true
-    entry=
+  flock "${mutex_wait[@]}" 8 && locked=1
+  # Only this owner may unlink its entry, even on a finish timeout.
+  ext rm -f -- "$entry" || true
+  entry=
+  if (( locked )); then
     [ "$running" = 0 ] || rewrite_holder
-    # Publish the deletion and release of the run lock together under the mutex.
     exec 9>&-
     flock -u 8
-  else
-    # Only an owner may unlink its own unique entry outside the mutex, and only
-    # when the mutex cannot be taken at finish. Unlink is atomic for readers.
-    ext rm -f -- "$entry" || true
-    entry=
   fi
   exec 7>&- 9>&- 8>&-
   mutex_open=0
@@ -808,6 +800,7 @@ fi
 fallback() {
   echo 'heavy: learned slice limit unavailable; falling back to full admission' >&2
   admission=full entry_slice=app.slice run_reserve=$((max_bytes / 1048576))
+  if [[ -n "$entry" ]] && ! write_entry waiting 0; then echo 'heavy: cannot update waiting entry' >&2; exit 75; fi
 }
 if [ "$admission" = learned ]; then
   entry_slice=${values[slice]}
@@ -827,13 +820,9 @@ slice_limit() {
   (( budget > 0 ))
 }
 prepare_slice() {
-  if [ -z "$active_slice" ]; then
-    ext systemctl --user set-property --runtime "$entry_slice" "MemoryMax=${slice_mb}M" &&
-      ext systemctl --user start "$entry_slice" &&
-      slice_limit "$entry_slice" && (( budget == slice_mb )) || return 1
-  else
-    entry_slice=$active_slice
-  fi
+  if [ -n "$active_slice" ]; then entry_slice=$active_slice; return; fi
+  ext systemctl --user set-property --runtime "$entry_slice" "MemoryMax=${slice_mb}M" &&
+    ext systemctl --user start "$entry_slice" && slice_limit "$entry_slice" && (( budget == slice_mb ))
 }
 [ "$policy_alone" = 0 ] || mode=exclusive
 request_fields="$((max_bytes / 1048576)) $MIN_AVAIL_MB ${values[margin_mb]} $RESERVE_MB ${values[pass_max_mb]} ${values[pass_wait_s]} ${values[max_load]} $((slice_mb > 0 ? slice_mb : 0))"
@@ -900,17 +889,21 @@ can_pass() {
 }
 count_peer() {
   n=$((n + 1)); [ "$e_mode" != exclusive ] || exclusive=1
-  for key in ${e_keys[@]+"${e_keys[@]}"}; do running_keys[$key]="pid $e_pid"; done
+  local holder="pid $e_pid"
   if [ -n "${orphaned[$path]:-}" ]; then
-    for key in ${e_keys[@]+"${e_keys[@]}"}; do running_keys[$key]=$e_unit.scope; done
+    holder=$e_unit.scope
     orphan_units+="${orphan_units:+, }$e_unit.scope"
     [ "$e_mode" != exclusive ] || orphan_exclusive+="${orphan_exclusive:+, }$e_unit.scope"
   fi
+  for key in ${e_keys[@]+"${e_keys[@]}"}; do running_keys[$key]=$holder; done
   if [ "$e_limit" != 0 ] && { [ "$count_limit" = 0 ] || [ "$e_limit" -lt "$count_limit" ]; }; then count_limit=$e_limit; fi
   if [ "$e_unit" != none ]; then
     debit=$e_cap
     if [ "$e_admission" = learned ]; then
-      anon=$(ext awk '$1=="anon" && $2 ~ /^[0123456789]+$/ {printf "%.0f", int($2/1048576); found=1; exit} END {if (!found) print 0}' "$(slice_path "$e_slice")/$e_unit.scope/memory.stat" 2>/dev/null) || anon=0
+      anon=0
+      while read -r name bytes _; do
+        if [[ "$name" = anon && "$bytes" =~ ^[0123456789]{1,18}$ ]]; then anon=$((10#$bytes / 1048576)); break; fi
+      done 2>/dev/null < "$(slice_path "$e_slice")/$e_unit.scope/memory.stat" || :
       active_slice=$e_slice
       used=$((used + (e_reserve > anon ? e_reserve : anon)))
       debit=$((e_reserve > anon ? e_reserve - anon : 0))
@@ -919,7 +912,7 @@ count_peer() {
   fi
 }
 declare -A running_keys=()
-last_reason='' next_message=0
+last_reason='' next_message=0 warned_slice=0
 while :; do
   take_mutex
   require_memory; avail_start=$available
@@ -933,9 +926,12 @@ while :; do
     (( available >= avail_start )) || avail_start=$available
     if ! slice_limit "$active_slice" 2>/dev/null; then
       budget=
-      if [ "$admission" = learned ]; then fallback; write_entry waiting 0 || exit 75; fi
+      if [ "$admission" = learned ]; then fallback; fi
     elif [ "$admission" = learned ] && [[ "$budget" != "$slice_mb" || "$active_slice" != "$entry_slice" ]]; then
-      if [ "$last_reason" = '' ]; then echo "heavy: using active $active_slice limit of $budget MB instead of $entry_slice $slice_mb MB" >&2; fi
+      if (( !warned_slice )); then
+        echo "heavy: using active $active_slice limit of $budget MB instead of $entry_slice $slice_mb MB" >&2
+        warned_slice=1
+      fi
     fi
   fi
   read -r load_start _ 2>/dev/null < "${HEAVY_LOADAVG:-/proc/loadavg}" || load_start=0
@@ -969,7 +965,6 @@ while :; do
     if flock "$lock_mode" -n 9; then
       if [ "$admission" = learned ] && ! prepare_slice 2>/dev/null; then
         fallback; passed=false
-        write_entry waiting 0 || exit 75
         flock -u 9; flock -u 8
         continue
       fi
@@ -1033,7 +1028,7 @@ remove_samples() {
 }
 for dir in "$state"/heavy-peak.*; do
   [[ -d "$dir" && ! -L "$dir" && "${dir##*/}" =~ ^heavy-peak\.([123456789][0123456789]*)\.[a-zA-Z0-9]{6}$ ]] || continue
-  kill -0 "${BASH_REMATCH[1]}" 2>/dev/null || remove_samples "$dir" || :
+  caller=${BASH_REMATCH[1]} caller_start='' caller_alive || remove_samples "$dir" || :
 done
 export HEAVY_NOTE_FILE=/dev/null
 if dir=$(ext mktemp -d "$state/heavy-peak.$$.XXXXXX" 2>/dev/null); then
