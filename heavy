@@ -119,8 +119,24 @@ Output NUL-terminated kind=, repo=, reserve_mb=, mem_max=, key= (repeatable),
 alone=1, arg= (repeatable, replaces the command). Exit 65 refuses; other failures
 or invalid records exit 64. Stderr is always forwarded. Nested calls receive
   HEAVY_NESTED=1 and apply only argument replacements and refusal.
-Status and summary require jq and emit version:1 JSON with --json. Summary defaults
-to 7 days; 0 means all history. See README for both schemas and a neutral policy.
+Use positive whole MB for reserve_mb, an IEC size for mem_max, and nonempty
+labels for repo, kind and keys. The last scalar wins. See examples/policy.sh.
+
+Changes in 0.3
+Full admission remains the default. Waiting runs leave when their caller dies.
+0.2.1 sees the full cap of each live 0.3 run. It can sweep an orphan outside
+app.slice, losing its keys and reservation. Upgrade before enabling learned mode.
+Set max_load to limit starts beside peers. reap_on_signal stops leftover scope
+processes after exit codes 129 to 192. Logs add samples, tree and optional note.
+
+Reports require jq. With --json, status returns version 1 and two arrays:
+  {"version":1,"running":[],"waiting":[]}
+Each run has ticket, pid, state, repo, kind, admission, reserve_mb, age_s, unit,
+orphan and reason. Summary defaults to 7 days. Use 0 for all history.
+  {"version":1,"days":7,"kinds":[],"heat":{"max_temp_c":null,"throttled_ms":null},"repeats":[]}
+Each kind has kind, runs, wait_s (p50/p95/total), duration_s (p50), peak_mb
+(p95), over_reserve and rc137. Each repeat has repo, kind, tree, successful_runs
+and repeats. A repeat counts a success after the first on an unchanged tree.
 
 Exit: command status; 75 when a wait times out or no RAM is left after the reserve;
 64 for usage, invalid settings or policy failure; 65 for policy refusal. Without a user bus, runs uncapped and alone.
@@ -192,7 +208,7 @@ invalid() {
 }
 path_setting() {
   local key=$1
-  if [[ "${values[$key]}" == '~/'* ]]; then
+  if [[ "${values[$key]}" == \~/* ]]; then
     [ -n "${HOME:-}" ] || invalid "$key" 'leading ~/ requires a non-empty HOME'
     values[$key]=${HOME:-}/${values[$key]:2}
   fi
