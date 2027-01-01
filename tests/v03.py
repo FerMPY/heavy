@@ -1585,6 +1585,32 @@ printf 'key=db\0'""",
         self.release('a', p)
         self.release('b', q)
 
+    def test_ignored_term_cannot_block_finish(self):
+        for skip in ('0', '1'):
+            with self.subTest(skip=skip):
+                proc = self.launch(
+                    'ignored',
+                    heavy=None,
+                    cmd=[
+                        'bash',
+                        '-c',
+                        """trap '' TERM; exec "$@" """,
+                        '_',
+                        str(HEAVY),
+                        'bash',
+                        '-c',
+                        'exit 23',
+                    ],
+                    HEAVY_SKIP_SYSTEMD=skip,
+                )
+                try:
+                    self.assertEqual(proc.wait(timeout=3), 23)
+                    self.assertEqual(self.entries(), [])
+                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait()
+                    self.fail('wrapper waited indefinitely after command exit')
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

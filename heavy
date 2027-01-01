@@ -644,7 +644,7 @@ finish_entry() {
 cleanup() {
   set +e
   if (( mutex_open && !in_command )); then finish_entry; fi
-  [ -z "$sampler" ] || kill "$sampler" 2>/dev/null
+  [ -z "$sampler" ] || kill -KILL "$sampler" 2>/dev/null
   if [ -n "$tree_pid" ]; then kill "$tree_pid" 2>/dev/null; wait "$tree_pid"; fi
   [ -z "$peak_file" ] || remove_samples "${peak_file%/*}"
   if [ -n "$policy_pid" ]; then kill "$policy_pid" 2>/dev/null; wait "$policy_pid"; fi
@@ -1143,11 +1143,12 @@ end=$(ext date +%s)
 in_command=0
 trap '' PIPE
 # Post-command failures cannot change the completed command's status.
+finish_entry
 if [ -n "$sampler" ]; then
-  kill "$sampler" 2>/dev/null; wait "$sampler" 2>/dev/null; sampler=
+  # The sampler can inherit an ignored TERM and needs no shutdown work.
+  kill -KILL "$sampler" 2>/dev/null; wait "$sampler" 2>/dev/null; sampler=
   sample_metrics 0 2>/dev/null
 fi
-finish_entry
 if [ -n "$tree_pid" ]; then
   if wait "$tree_pid" && read -r tree < "$peak_file.tree" && [[ "$tree" =~ ^[abcdef0123456789]{40,64}$ ]]; then tree_json=\"${tree:0:12}\"; fi
   tree_pid=
