@@ -1512,7 +1512,8 @@ with open(os.environ['HEAVY_NOTE_FILE'],'w') as f:
             self.assertIn(text, query['body'][0])
         for private in (str(self.p), '/private'):
             self.assertNotIn(private, query['body'][0])
-        long = self.run_heavy('--feedback', '--expected', 'ü' * 2000, '--actual', 'b')
+        long = self.run_heavy('--feedback', '--expected', 'ü' * 2000, '--actual', 'b\x1b[2J\nc')
+        self.assertIn('b [2J\nc', long.stdout)
         # The text to paste holds this report only, not earlier ones.
         self.assertIn('ü' * 2000, long.stdout)
         self.assertNotIn('three', long.stdout)
@@ -1540,7 +1541,13 @@ with open(os.environ['HEAVY_NOTE_FILE'],'w') as f:
             result = subprocess.run([str(self.p / 'link'), *args], env=self.env | {'HEAVY_FEEDBACK_TO': 'issue'},
                                     text=True, capture_output=True, timeout=20)
             self.assertEqual((result.returncode, 'github' in result.stdout), (0, not marked), result.stderr)
-        self.assertEqual(len((self.p / 'state/heavy-feedback.jsonl').read_text().splitlines()), 7)
+        # heavy closes descriptor 7, so a copy started through it cannot find its folder.
+        with open(installed / 'heavy') as script:
+            result = subprocess.run(['bash', '-c', 'exec 7<&0 </dev/null; exec /dev/fd/7 "$@"', 'x', *args], stdin=script,
+                                    env=self.env, text=True, capture_output=True, timeout=20)
+        self.assertEqual((result.returncode, 'github' in result.stdout), (0, False), result.stderr)
+        self.assertIn('feedback saved', result.stdout)
+        self.assertEqual(len((self.p / 'state/heavy-feedback.jsonl').read_text().splitlines()), 8)
 
     def test_feedback_is_saved_when_the_link_fails(self):
         real = shutil.which('jq')
@@ -1549,8 +1556,11 @@ with open(os.environ['HEAVY_NOTE_FILE'],'w') as f:
         fake.chmod(0o755)
         result = self.run_heavy('--feedback', '--expected', 'a', '--actual', 'b')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('cannot build the issue link', result.stderr)
+        self.assertIn('cannot show the issue link', result.stderr)
         self.assertEqual(len((self.p / 'state/heavy-feedback.jsonl').read_text().splitlines()), 1)
+        fake.write_text(f'#!/bin/sh\ncase "$*" in *issues/new*) kill -PIPE $PPID ;; esac\nexec {real} "$@"\n')
+        result = self.run_heavy('--feedback', '--expected', 'a', '--actual', 'b')
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_status_mutex_timeout(self):
         ledger = self.p / 'lock.runs'
