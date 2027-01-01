@@ -382,7 +382,11 @@ if [ "$report_mode" = feedback ]; then
     [ "${origins[$key]}" != default ] || continue
     case "$key" in state_dir|lock|runlog|slice) ;; policy) changed+=(policy set) ;; *) changed+=("$key" "${values[$key]}") ;; esac
   done
-  for key in HEAVY_RUN_RESERVE_MB HEAVY_SKIP_SYSTEMD; do [ -z "${!key:-}" ] || changed+=("$key" "${!key}"); done
+  for key in HEAVY_RUN_RESERVE_MB HEAVY_SKIP_SYSTEMD; do
+    [ -n "${!key:-}" ] || continue
+    # Nothing has checked these two yet, and any other text in them could be private.
+    if [[ "${!key}" =~ ^[0123456789]{1,10}$ ]]; then changed+=("$key" "${!key}"); else changed+=("$key" invalid); fi
+  done
   entry_json=$(ext jq -cn --arg version "$version" --arg expected "${note[expected]}" --arg actual "${note[actual]}" \
     --arg workaround "${note[workaround]:-}" '
       {ts:(now|todateiso8601),version:$version,expected:$expected,actual:$actual,
@@ -391,13 +395,18 @@ if [ "$report_mode" = feedback ]; then
     (umask 077; exec 7>>"$feedback_file" && flock -w 10 7 && printf '%s\n' "$entry_json" >&7) ||
     { echo "heavy: cannot write feedback to $feedback_file" >&2; exit 75; }
   echo "heavy: feedback saved in $feedback_file; nothing was sent"
-  if [ "${values[feedback_to]}" = issue ]; then
+  # Whoever installs heavy can keep reports private for every caller, whatever its settings say.
+  own_file=$(ext realpath -- "$0") || own_file=
+  if [[ "${values[feedback_to]}" = issue && -n "$own_file" && ! -e "${own_file%/*}/feedback-local" ]]; then
     echo 'heavy: to report it, a person checks it for private details, then opens this public issue form and submits it:'
     # GitHub refuses a long address. The text of a long report is then pasted in.
-    ext jq -r '
-      "https://github.com/FerMPY/heavy/issues/new?title=" + ("Feedback: " + (.expected | gsub("\\s+"; " ") | .[:80]) | @uri) as $form
-      | ("**Expected**\n\n\(.expected)\n\n**Actual**\n\n\(.actual)\n\n**Workaround**\n\n\(.workaround // "none")\n\nheavy \(.version), changed settings: `\(.settings | tojson)`\n" | @uri) as $body
-      | if ($body | length) <= 6000 then "\($form)&body=\($body)" else "\($form)\n(too long to fill in; paste the text from heavy --feedback)" end' <<< "$entry_json"
+    # jq 1.6 leaves parentheses alone, which would end a Markdown link early.
+    ext jq -r 'def enc: @uri | gsub("\\("; "%28") | gsub("\\)"; "%29");
+      "https://github.com/FerMPY/heavy/issues/new?title=" + ("Feedback: " + (.expected | gsub("\\s+"; " ") | .[:80]) | enc) as $form
+      | ("**Expected**\n\n\(.expected)\n\n**Actual**\n\n\(.actual)\n\n**Workaround**\n\n\(.workaround // "none")\n\nheavy \(.version), changed settings: `\(.settings | tojson)`\n") as $text
+      | ($text | enc) as $body
+      | if ($body | length) <= 6000 then "\($form)&body=\($body)" else "\($form)\nThe text is too long for the link. Paste this into the form:\n\n\($text)" end' <<< "$entry_json" ||
+      echo 'heavy: cannot build the issue link; the feedback is saved' >&2
   fi
   exit 0
 fi

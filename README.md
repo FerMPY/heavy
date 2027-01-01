@@ -503,7 +503,8 @@ filled in. The issue is public, so a person should check the text for private de
 submitting it. An agent should show the link and not submit it.
 
 Set `feedback_to = local` where reports are collected another way or must stay private.
-Heavy then prints no link.
+Heavy then prints no link. To enforce that for every caller of an installed copy, put a file
+named `feedback-local` beside the `heavy` executable. No setting overrides it.
 
 To fix a report: reproduce it in a test, fix it here, release it, then update the copies.
 
@@ -630,7 +631,8 @@ The scope probe is not refreshed during a long admission wait.
 
 ## Unreleased
 
-1. `--feedback` prints a link to a filled-in GitHub issue. `feedback_to = local` turns it off.
+1. `--feedback` prints a link to a filled-in GitHub issue. `feedback_to = local` or a
+   `feedback-local` file beside the executable turns it off.
 
 ## Changes in 0.3.1
 
