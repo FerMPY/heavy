@@ -1661,6 +1661,17 @@ printf 'key=db\0'""",
         self.assertEqual(self.run_heavy('true', HEAVY_WAIT_MAX_S='0', **opts).returncode, 0)
         self.assertEqual(list(entry.parent.glob('*.pid')), [])
 
+    def test_executables_named_like_helpers(self):
+        self.script('check_caller', 'echo from-path; exit 23')
+        p = self.start('owner', HEAVY_SKIP_SYSTEMD='1')
+        with self.subTest(nested=True):
+            r = self.run_heavy('check_caller', HEAVY_RUN=str(self.entry(p)))
+            self.assertEqual((r.returncode, r.stdout), (23, 'from-path\n'), r.stderr)
+        self.release('owner', p)
+        r = self.run_heavy('check_caller', HEAVY_SKIP_SYSTEMD='1')
+        self.assertEqual((r.returncode, r.stdout), (23, 'from-path\n'), r.stderr)
+        self.assertEqual(self.run_heavy('printf', 'builtin', HEAVY_SKIP_SYSTEMD='1').stdout, 'builtin')
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
