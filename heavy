@@ -1124,7 +1124,7 @@ if [ "$cap" = none ]; then
 else
   slice_args=()
   [ "$entry_slice" = app.slice ] || slice_args=(--slice="$entry_slice")
-  run_command systemd-run --user --scope --quiet --unit="$unit" -p MemoryMax="${cap_mb}M" -p MemorySwapMax="${values[swap_max]}" ${slice_args[@]+"${slice_args[@]}"} -- "$@"
+  run_command systemd-run --user --scope --quiet --collect --unit="$unit" -p MemoryMax="${cap_mb}M" -p MemorySwapMax="${values[swap_max]}" ${slice_args[@]+"${slice_args[@]}"} -- "$@"
 fi
 rc=$?
 end=$(ext date +%s)

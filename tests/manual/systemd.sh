@@ -109,6 +109,9 @@ try:
     rows = [json.loads(line) for line in (tmp/'runs.jsonl').read_text().splitlines()]
     assert sorted(row['rc'] for row in rows) == [0, 137]
     assert all(row['reserve_mb'] == 16 and row['effective_cap_mb'] == 64 for row in rows)
+    units = subprocess.run(['systemctl', '--user', 'list-units', '--no-legend', '--plain', '--state=failed', f'heavy-{jobs[-1].pid}-*'],
+                           capture_output=True, text=True, check=True).stdout
+    assert not units.strip(), 'the killed run left a failed unit: ' + units
     print('survivor: rc=0, both log records verified, PASS', flush=True)
 finally:
     for name in ('survivor', 'victim'):

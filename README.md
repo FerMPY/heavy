@@ -589,6 +589,7 @@ The scope probe is not refreshed during a long admission wait.
 2. Caller watching, worktree hashes and heat sampling are opt-in. Log records
    add eight fields and optional notes add `note`. Status and summary offer versioned JSON.
    Only the reports, policy, learned admission and logging need jq.
+   A run killed for memory no longer leaves a failed user unit behind.
 3. **Mixed 0.2.1/0.3 machines share one lock and FIFO tickets.** The first ledger
    line remains exactly version 1 with the full effective cap. 0.2.1 conservatively
    reserves that full cap even for a learned run. 0.3 counts 0.2.1 as full. Live
