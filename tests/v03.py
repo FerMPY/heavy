@@ -44,6 +44,13 @@ SYSTEMCTL = r'''#!/usr/bin/env python3
 import os, sys
 with open(os.environ['SYSTEMCTL_CALLS'],'a') as f: f.write(' '.join(sys.argv[1:])+'\n')
 if os.environ.get('TEST_SLICE_FAIL'): sys.exit(1)
+if os.environ.get('TEST_SLOW_ACTION') in sys.argv:
+    import time
+    time.sleep(6)
+if os.environ.get('TEST_HOLD_PREP') and 'set-property' in sys.argv:
+    import time
+    open('preparing','w').close()
+    while not os.path.exists('prepared'): time.sleep(.02)
 if 'set-property' in sys.argv:
     import pathlib
     base=pathlib.Path(os.environ['TEST_USER_CG'])
@@ -1671,6 +1678,40 @@ printf 'key=db\0'""",
         r = self.run_heavy('check_caller', HEAVY_SKIP_SYSTEMD='1')
         self.assertEqual((r.returncode, r.stdout), (23, 'from-path\n'), r.stderr)
         self.assertEqual(self.run_heavy('printf', 'builtin', HEAVY_SKIP_SYSTEMD='1').stdout, 'builtin')
+
+    def test_manager_timeout_falls_back(self):
+        for action in ['set-property', 'start']:
+            with self.subTest(action=action):
+                start = time.monotonic()
+                r = self.run_heavy('true', **self.learned(), TEST_SLOW_ACTION=action)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertLess(time.monotonic() - start, 5)
+                self.assertIn('falling back to full', r.stderr)
+                self.assertNotIn('--slice=', (self.p / 'systemd.calls').read_text().splitlines()[-1])
+
+    def test_caller_dies_during_preparation(self):
+        parent = self.launch(
+            'parent',
+            heavy=None,
+            cmd=[
+                'bash',
+                '-c',
+                '"$1" touch forbidden & while ! test -e preparing; do sleep .02; done',
+                '_',
+                str(HEAVY),
+            ],
+            HEAVY_WATCH_CALLER='1',
+            TEST_HOLD_PREP='1',
+            **self.learned(),
+        )
+        self.assertEqual(parent.wait(timeout=4), 0)
+        (self.p / 'prepared').touch()
+        self.await_(
+            lambda: (
+                (self.p / 'forbidden').exists() or 'caller exited' in (self.p / 'parent.err').read_text()
+            )
+        )
+        self.assertFalse((self.p / 'forbidden').exists())
 
 
 if __name__ == '__main__':

@@ -854,8 +854,8 @@ slice_limit() {
 }
 prepare_slice() {
   if [ -n "$active_slice" ]; then entry_slice=$active_slice; return; fi
-  ext systemctl --user set-property --runtime "$entry_slice" "MemoryMax=${slice_mb}M" &&
-    ext systemctl --user start "$entry_slice" && slice_limit "$entry_slice" && (( budget == slice_mb ))
+  ext timeout -k 1 3 systemctl --user set-property --runtime "$entry_slice" "MemoryMax=${slice_mb}M" &&
+    ext timeout -k 1 3 systemctl --user start "$entry_slice" && slice_limit "$entry_slice" && (( budget == slice_mb ))
 }
 [ "$policy_alone" = 0 ] || mode=exclusive
 request_fields="$((max_bytes / 1048576)) $MIN_AVAIL_MB ${values[margin_mb]} $RESERVE_MB ${values[pass_max_mb]} ${values[pass_wait_s]} ${values[max_load]} $((slice_mb > 0 ? slice_mb : 0))"
@@ -1012,6 +1012,7 @@ while :; do
       running=1 wait_reason=none
       [ "$admission" != full ] || run_reserve=$cap_mb
       holder_line="pid $$ since $(ext date -u +%FT%TZ) in $PWD: $holder_prog"
+      check_caller
       write_entry running "$cap_mb" || { echo 'heavy: cannot update run entry' >&2; exit 75; }
       rewrite_holder
       runs_at_start=$n held_mb_at_start=$held wait_secs=$waited
