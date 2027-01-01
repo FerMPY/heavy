@@ -206,6 +206,7 @@ not override config values. `heavy --help` prints this machine's derived default
 | Sample thermal sensors | `HEAVY_LOG_HEAT` | `log_heat` | `false` |
 | Leave the queue when the caller dies | `HEAVY_WATCH_CALLER` | `watch_caller` | `false` |
 | Refuse a run that cannot be capped | `HEAVY_REQUIRE_CAP` | `require_cap` | `false` |
+| Offer a public issue for feedback | `HEAVY_FEEDBACK_TO` | `feedback_to` | `issue` (`local` does not) |
 | Skip user-bus probe and scope | `HEAVY_SKIP_SYSTEMD` | — | `0` |
 | Admission rule | `HEAVY_ADMISSION` | `admission` | `full` (opt in with `learned`) |
 | Learned reserve override, MB | `HEAVY_RUN_RESERVE_MB` | — | history estimate, or policy reserve |
@@ -492,10 +493,17 @@ heavy --feedback --expected 'two 2G runs start together' \
 
 This appends one JSON line to `heavy-feedback.jsonl` in the state directory, with the
 time, the version and the settings that differ from the defaults. Paths and the slice name are left
-out. Heavy sends nothing anywhere. Describe the behavior, without commands, folders
-or project names, so an entry can be shared. Each text holds up to 2000 characters.
+out. Describe the behavior, without commands, folders or project names, so an entry can
+be shared. Each text holds up to 2000 characters.
 `heavy --feedback` lists the entries; `--json` prints them as JSON Lines. If a bad setting
 stops the command, run it with that setting removed.
+
+Heavy sends nothing itself. It prints a link to an issue form on GitHub with the report
+filled in. The issue is public, so a person should check the text for private details before
+submitting it. An agent should show the link and not submit it.
+
+Set `feedback_to = local` where reports are collected another way or must stay private.
+Heavy then prints no link.
 
 To fix a report: reproduce it in a test, fix it here, release it, then update the copies.
 
@@ -619,6 +627,10 @@ Never delete the ledger by hand while runs are active:
 doing so loses their reservations and can admit too many runs. A wrapper killed
 between launching a scope and its directory appearing can also lose its reservation.
 The scope probe is not refreshed during a long admission wait.
+
+## Unreleased
+
+1. `--feedback` prints a link to a filled-in GitHub issue. `feedback_to = local` turns it off.
 
 ## Changes in 0.3.1
 

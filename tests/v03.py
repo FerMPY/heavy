@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(os.environ['TEST_ROOT'])
 HEAVY = ROOT / 'heavy'
@@ -1168,6 +1169,7 @@ with open(os.environ['HEAVY_NOTE_FILE'],'w') as f:
             ('max_load', 'abc'),
             ('reap_on_signal', 'yes'),
             ('require_cap', 'yes'),
+            ('feedback_to', 'github'),
             ('log_tree', 'yes'),
             ('log_heat', 'yes'),
             ('watch_caller', 'yes'),
@@ -1496,6 +1498,30 @@ with open(os.environ['HEAVY_NOTE_FILE'],'w') as f:
         self.assertNotIn(str(self.p), json.dumps(rows))
         self.assertIn('workaround: c', self.run_heavy('--feedback').stdout)
         self.assertEqual(len(self.run_heavy('--feedback').stdout.splitlines()), 7)
+
+    def test_feedback_offers_a_public_issue_unless_local(self):
+        args = ['--feedback', '--expected', 'two & "three"\nruns #1', '--actual', '100% ü']
+        result = self.run_heavy(*args, HEAVY_MAX_RUNS='3', HEAVY_POLICY='/private/policy')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        link = urlsplit(result.stdout.splitlines()[-1])
+        self.assertEqual((link.netloc, link.path), ('github.com', '/FerMPY/heavy/issues/new'))
+        query = parse_qs(link.query)
+        self.assertEqual(query['title'], ['Feedback: two & "three" runs #1'])
+        for text in ('two & "three"\nruns #1', '100% ü', '"max_runs":"3"'):
+            self.assertIn(text, query['body'][0])
+        for private in (str(self.p), '/private'):
+            self.assertNotIn(private, query['body'][0])
+        long = self.run_heavy('--feedback', '--expected', 'ü' * 2000, '--actual', 'b')
+        self.assertIn('too long', long.stdout)
+        self.assertLess(max(map(len, long.stdout.splitlines())), 2000)
+        # Both ways to keep reports inside leave no link, and the report is still saved.
+        config = self.p / 'config'
+        config.write_text('feedback_to = local\n')
+        for extra in ({'HEAVY_FEEDBACK_TO': 'local'}, {'HEAVY_CONFIG': str(config)}):
+            result = self.run_heavy(*args, **extra)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn('github', result.stdout)
+        self.assertEqual(len((self.p / 'state/heavy-feedback.jsonl').read_text().splitlines()), 4)
 
     def test_status_mutex_timeout(self):
         ledger = self.p / 'lock.runs'
