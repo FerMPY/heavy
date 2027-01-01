@@ -86,6 +86,9 @@ HEAVY_MIN_AVAIL_MB    min_avail_mb     $default_min
 HEAVY_RESERVE_MB      reserve_mb       $default_reserve
 HEAVY_WAIT_MAX_S      wait_max_s       1800
 HEAVY_LOG_COMMANDS    log_commands     false
+HEAVY_LOG_TREE        log_tree         false
+HEAVY_LOG_HEAT        log_heat         false
+HEAVY_WATCH_CALLER    watch_caller     false
 HEAVY_MAX_RUNS        max_runs         $default_runs
 HEAVY_CGROUP_ROOT     —                /sys/fs/cgroup (test hook)
 HEAVY_SKIP_SYSTEMD    —                0
@@ -123,11 +126,12 @@ Use positive whole MB for reserve_mb, an IEC size for mem_max, and nonempty
 labels for repo, kind and keys. The last scalar wins. See examples/policy.sh.
 
 Changes in 0.3
-Full admission remains the default. Waiting runs leave when their caller dies.
+Full admission remains the default. Enable watch_caller to drop abandoned waiters.
 0.2.1 sees the full cap of each live 0.3 run. It can sweep an orphan outside
 app.slice, losing its keys and reservation. Upgrade before enabling learned mode.
 Set max_load to limit starts beside peers. reap_on_signal stops leftover scope
-processes after exit codes 129 to 192. Logs add samples, tree and optional note.
+processes on command status 129..192. Enable log_heat for ten-second sampling
+or log_tree for a best-effort worktree hash. JSON notes are limited to 16 KB.
 
 Reports require jq. With --json, status returns version 1 and two arrays:
   {"version":1,"running":[],"waiting":[]}
@@ -171,7 +175,7 @@ elif [ -f "$config_file" ] && [ -r "$config_file" ]; then
     if [[ "$line" != *=* ]]; then config_warn 'expected key = value'; continue; fi
     trim "${line%%=*}"; key=$trimmed
     case "$key" in
-      state_dir|lock|runlog|mem_max|min_avail_mb|reserve_mb|wait_max_s|log_commands|max_runs|admission|margin_mb|total_max|slice|policy|pass_max_mb|pass_wait_s|swap_max|max_load|reap_on_signal) ;;
+      state_dir|lock|runlog|mem_max|min_avail_mb|reserve_mb|wait_max_s|log_commands|log_heat|log_tree|watch_caller|max_runs|admission|margin_mb|total_max|slice|policy|pass_max_mb|pass_wait_s|swap_max|max_load|reap_on_signal) ;;
       *) config_warn "unknown key: $key"; continue ;;
     esac
     trim "${line#*=}"; value=$trimmed
@@ -226,7 +230,13 @@ setting mem_max HEAVY_MEM_MAX "$default_mem"
 setting min_avail_mb HEAVY_MIN_AVAIL_MB "$default_min"
 setting reserve_mb HEAVY_RESERVE_MB "$default_reserve"
 setting wait_max_s HEAVY_WAIT_MAX_S 1800
-setting log_commands HEAVY_LOG_COMMANDS false
+for key in log_commands log_tree log_heat watch_caller reap_on_signal; do
+  setting "$key" "HEAVY_${key^^}" false
+  case "${values[$key]}" in
+    true|1) values[$key]=1 ;; false|0) values[$key]=0 ;;
+    *) invalid "$key" 'expected true, false, 1 or 0' ;;
+  esac
+done
 setting max_runs HEAVY_MAX_RUNS "$default_runs"
 setting admission HEAVY_ADMISSION full
 setting margin_mb HEAVY_MARGIN_MB 4096
@@ -237,7 +247,6 @@ setting pass_max_mb HEAVY_PASS_MAX_MB 0
 setting pass_wait_s HEAVY_PASS_WAIT_S 300
 setting swap_max HEAVY_SWAP_MAX 0
 setting max_load HEAVY_MAX_LOAD 0
-setting reap_on_signal HEAVY_REAP_ON_SIGNAL false
 [ -z "${values[policy]}" ] || path_setting policy
 path_setting lock; path_setting runlog
 for key in min_avail_mb reserve_mb wait_max_s max_runs margin_mb pass_max_mb pass_wait_s; do
@@ -248,12 +257,6 @@ command -v numfmt >/dev/null || { echo 'heavy: numfmt (coreutils) is required' >
 max_bytes=$(numfmt --from=iec -- "${values[mem_max]}" 2>/dev/null) || invalid mem_max 'cannot convert cap; bare numbers are bytes'
 [ "${#max_bytes}" -le 18 ] || invalid mem_max 'cap is too large'
 [ "$max_bytes" -ge 1048576 ] || invalid mem_max 'cap must be at least 1 MB; a bare number is bytes'
-case "${values[log_commands]}" in
-  true|1) log_commands=true ;;
-  false|0) log_commands=false ;;
-  *) invalid log_commands 'expected true, false, 1 or 0' ;;
-esac
-case "${values[reap_on_signal]}" in true|1) reap_on_signal=1 ;; false|0) reap_on_signal=0 ;; *) invalid reap_on_signal 'expected true, false, 1 or 0' ;; esac
 [[ "${values[max_load]}" =~ ^(0|[123456789][0123456789]{0,9})(\.[0123456789]{1,3})?$ ]] || invalid max_load 'expected a nonnegative load, with up to three decimal places'
 if [ "${values[swap_max]}" != 0 ]; then
   [[ "${values[swap_max]}" =~ ^[123456789][0123456789]*[KMGTP]?$ ]] || invalid swap_max 'expected 0 or a positive IEC size (bare numbers are bytes)'
@@ -556,7 +559,7 @@ finish_entry() {
   [ -n "$entry" ] || return 0
   # Bash runs deferred traps after the foreground command returns. Cleanup by
   # the owner therefore always removes its entry; SIGKILL leaves a real orphan.
-  if [ "$command_started" = 1 ] && [ "$entry_unit" != none ] && [ "$reap_on_signal" = 1 ] &&
+  if [ "$command_started" = 1 ] && [ "$entry_unit" != none ] && [ "${values[reap_on_signal]}" = 1 ] &&
      [ "${rc:-0}" -gt 128 ] && [ "${rc:-0}" -le 192 ]; then
     ext systemctl --user stop "$entry_unit.scope" 2>/dev/null || echo "heavy: warning: cannot stop $entry_unit.scope" >&2
   fi
@@ -611,8 +614,8 @@ caller_alive() {
 }
 # A caller outside this PID namespace (a container's first process) or already gone
 # cannot be watched; the run then waits like any other instead of exiting.
-watch_caller=1
-caller_alive || watch_caller=0
+watch_caller=${values[watch_caller]}
+if [ "$watch_caller" = 1 ]; then caller_alive || watch_caller=0; fi
 check_caller() {
   if [ "$watch_caller" = 1 ] && ! caller_alive; then
     ledger_busy=1
@@ -624,11 +627,10 @@ take_mutex() {
   check_caller
   # Uncontended bookkeeping consumes no mutex-wait budget.
   flock -n 8 && return 0
-  local before grace
+  local before
   while :; do
-    before=$SECONDS; grace=2
-    if [ "$((WAIT_MAX_S - waited))" = 1 ]; then grace=1; fi
-    if flock -w "$grace" 8; then
+    before=$SECONDS
+    if flock -w 2 8; then
       waited=$((waited + SECONDS - before)); check_caller; return 0
     fi
     waited=$((waited + SECONDS - before))
@@ -754,7 +756,7 @@ fi
 [ "$policy_alone" = 0 ] || mode=exclusive
 request_fields="$((max_bytes / 1048576)) $MIN_AVAIL_MB ${values[margin_mb]} $RESERVE_MB ${values[pass_max_mb]} ${values[pass_wait_s]} ${values[max_load]}"
 holder_prog=$prog
-[ "$log_commands" != true ] || holder_prog=$*
+[ "${values[log_commands]}" = 0 ] || holder_prog=$*
 take_mutex
 arrival=$(ext date +%s)
 holder_line="pid $$ since $(ext date -u +%FT%TZ) in $PWD: $holder_prog"
@@ -1019,7 +1021,7 @@ if [ -f "$HEAVY_NOTE_FILE" ] && [ ! -L "$HEAVY_NOTE_FILE" ] && [ -r "$HEAVY_NOTE
   note_file=$HEAVY_NOTE_FILE
 fi
 cmd_args=()
-[ "$log_commands" != true ] || cmd_args=(--arg cmd "$*")
+[ "${values[log_commands]}" = 0 ] || cmd_args=(--arg cmd "$*")
 log_line=$(ext jq -nc --arg ts "$(ext date -u +%FT%TZ)" --arg cwd "$PWD" --arg prog "$prog" --argjson rc "$rc" \
   --argjson secs "$((end - start))" --argjson peak "$peak_json" --argjson avail "$avail_start" \
   --arg cap "$cap" --argjson cap_mb "$cap_mb" --argjson wait_secs "$wait_secs" --argjson runs "$runs_at_start" \
