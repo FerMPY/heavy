@@ -3,7 +3,7 @@
 Several agents or builds sharing a Linux machine can exhaust its memory together.
 `heavy` runs their commands side by side when memory allows, waits for room, and
 uses a systemd user scope to cap memory. It records a small JSON line after each run.
-Version 0.3.1 is a single Bash file you can copy or vendor independently.
+Version 0.3.2 is a single Bash file you can copy or vendor independently.
 
 ## Requirements
 
@@ -532,7 +532,7 @@ processes.
 
 Every tool wrapping builds on the same machine must use the **same lock path**.
 The default lock is per user. Serializing several accounts is not supported in
-0.3.1.
+0.3.2.
 
 An agent sandbox must be able to write the state directory, including wherever
 `HEAVY_LOCK` and `HEAVY_STATE_DIR` point. For Codex, add this to
@@ -629,7 +629,7 @@ doing so loses their reservations and can admit too many runs. A wrapper killed
 between launching a scope and its directory appearing can also lose its reservation.
 The scope probe is not refreshed during a long admission wait.
 
-## Unreleased
+## Changes in 0.3.2
 
 1. `--feedback` prints a link to a filled-in GitHub issue. `feedback_to = local` or a
    `feedback-local` file beside the executable turns it off.

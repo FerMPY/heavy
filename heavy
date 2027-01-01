@@ -19,7 +19,7 @@ if [ -d /proc/$$/fdinfo ]; then
 fi
 [ "$stderr_closed" = 0 ] || exec 2>/dev/null
 [ $# -gt 0 ] || { echo 'usage: heavy <command...>' >&2; exit 64; }
-version=0.3.1 report_mode='' json_output=0 summary_days=7
+version=0.3.2 report_mode='' json_output=0 summary_days=7
 declare -A note=()
 case "$1" in
   --feedback)
