@@ -4,12 +4,14 @@ import fcntl
 import hashlib
 import json
 import os
+import shutil
 import signal
 import subprocess
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(os.environ['TEST_ROOT'])
 HEAVY = ROOT / 'heavy'
@@ -1168,6 +1170,7 @@ with open(os.environ['HEAVY_NOTE_FILE'],'w') as f:
             ('max_load', 'abc'),
             ('reap_on_signal', 'yes'),
             ('require_cap', 'yes'),
+            ('feedback_to', 'github'),
             ('log_tree', 'yes'),
             ('log_heat', 'yes'),
             ('watch_caller', 'yes'),
@@ -1496,6 +1499,68 @@ with open(os.environ['HEAVY_NOTE_FILE'],'w') as f:
         self.assertNotIn(str(self.p), json.dumps(rows))
         self.assertIn('workaround: c', self.run_heavy('--feedback').stdout)
         self.assertEqual(len(self.run_heavy('--feedback').stdout.splitlines()), 7)
+
+    def test_feedback_offers_a_public_issue_unless_local(self):
+        args = ['--feedback', '--expected', 'two & "three"\nruns #1', '--actual', '100% ü']
+        result = self.run_heavy(*args, HEAVY_MAX_RUNS='3', HEAVY_POLICY='/private/policy')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        link = urlsplit(result.stdout.splitlines()[-1])
+        self.assertEqual((link.netloc, link.path), ('github.com', '/FerMPY/heavy/issues/new'))
+        query = parse_qs(link.query)
+        self.assertEqual(query['title'], ['Feedback: two & "three" runs #1'])
+        for text in ('two & "three"\nruns #1', '100% ü', '"max_runs":"3"'):
+            self.assertIn(text, query['body'][0])
+        for private in (str(self.p), '/private'):
+            self.assertNotIn(private, query['body'][0])
+        long = self.run_heavy('--feedback', '--expected', 'ü' * 2000, '--actual', 'b\x1b[2J\nc')
+        self.assertIn('b [2J\nc', long.stdout)
+        # The text to paste holds this report only, not earlier ones.
+        self.assertIn('ü' * 2000, long.stdout)
+        self.assertNotIn('three', long.stdout)
+        self.assertNotIn('body=', long.stdout)
+        odd = self.run_heavy('--feedback', '--expected', '1) a (b)', '--actual', 'b',
+                             HEAVY_SKIP_SYSTEMD='/private/acme', HEAVY_RUN_RESERVE_MB='--version')
+        self.assertEqual(odd.returncode, 0, odd.stderr)
+        self.assertNotRegex(odd.stdout.splitlines()[-1], r'[()]')
+        self.assertIn('"HEAVY_RUN_RESERVE_MB":"invalid","HEAVY_SKIP_SYSTEMD":"invalid"', parse_qs(odd.stdout)['body'][0])
+        # Both ways to keep reports inside leave no link, and the report is still saved.
+        config = self.p / 'config'
+        config.write_text('feedback_to = local\n')
+        for extra in ({'HEAVY_FEEDBACK_TO': 'local'}, {'HEAVY_CONFIG': str(config)}):
+            result = self.run_heavy(*args, **extra)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn('github', result.stdout)
+        # A marker beside the installed file wins over every setting, also through a link.
+        installed = self.p / 'installed'
+        installed.mkdir()
+        shutil.copy(HEAVY, installed / 'heavy')
+        (self.p / 'link').symlink_to(installed / 'heavy')
+        for marked in (False, True):
+            if marked:
+                (installed / 'feedback-local').touch()
+            result = subprocess.run([str(self.p / 'link'), *args], env=self.env | {'HEAVY_FEEDBACK_TO': 'issue'},
+                                    text=True, capture_output=True, timeout=20)
+            self.assertEqual((result.returncode, 'github' in result.stdout), (0, not marked), result.stderr)
+        # heavy closes descriptor 7, so a copy started through it cannot find its folder.
+        with open(installed / 'heavy') as script:
+            result = subprocess.run(['bash', '-c', 'exec 7<&0 </dev/null; exec /dev/fd/7 "$@"', 'x', *args], stdin=script,
+                                    env=self.env, text=True, capture_output=True, timeout=20)
+        self.assertEqual((result.returncode, 'github' in result.stdout), (0, False), result.stderr)
+        self.assertIn('feedback saved', result.stdout)
+        self.assertEqual(len((self.p / 'state/heavy-feedback.jsonl').read_text().splitlines()), 8)
+
+    def test_feedback_is_saved_when_the_link_fails(self):
+        real = shutil.which('jq')
+        fake = self.bin / 'jq'
+        fake.write_text(f'#!/bin/sh\ncase "$*" in *issues/new*) exit 42 ;; esac\nexec {real} "$@"\n')
+        fake.chmod(0o755)
+        result = self.run_heavy('--feedback', '--expected', 'a', '--actual', 'b')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('cannot show the issue link', result.stderr)
+        self.assertEqual(len((self.p / 'state/heavy-feedback.jsonl').read_text().splitlines()), 1)
+        fake.write_text(f'#!/bin/sh\ncase "$*" in *issues/new*) kill -PIPE $PPID ;; esac\nexec {real} "$@"\n')
+        result = self.run_heavy('--feedback', '--expected', 'a', '--actual', 'b')
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_status_mutex_timeout(self):
         ledger = self.p / 'lock.runs'

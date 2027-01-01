@@ -113,6 +113,7 @@ HEAVY_WATCH_CALLER    watch_caller     false
 HEAVY_REQUIRE_CAP     require_cap      false
 HEAVY_MAX_RUNS        max_runs         $default_runs
 HEAVY_CGROUP_ROOT     —                /sys/fs/cgroup (test hook)
+HEAVY_FEEDBACK_TO     feedback_to      issue (local prints no issue link)
 HEAVY_SKIP_SYSTEMD    —                0
 HEAVY_MEMINFO         —                /proc/meminfo (test hook)
 
@@ -207,7 +208,7 @@ elif [ -f "$config_file" ] && [ -r "$config_file" ]; then
     if [[ "$line" != *=* ]]; then config_warn 'expected key = value'; continue; fi
     trim "${line%%=*}"; key=$trimmed
     case "$key" in
-      state_dir|lock|runlog|mem_max|min_avail_mb|reserve_mb|wait_max_s|log_commands|log_heat|log_tree|watch_caller|require_cap|max_runs|admission|margin_mb|total_max|slice|policy|pass_max_mb|pass_wait_s|swap_max|max_load|reap_on_signal) ;;
+      state_dir|lock|runlog|mem_max|min_avail_mb|reserve_mb|wait_max_s|log_commands|log_heat|log_tree|watch_caller|require_cap|feedback_to|max_runs|admission|margin_mb|total_max|slice|policy|pass_max_mb|pass_wait_s|swap_max|max_load|reap_on_signal) ;;
       *) config_warn "unknown key: $key"; continue ;;
     esac
     trim "${line#*=}"; value=$trimmed
@@ -269,6 +270,7 @@ for key in log_commands log_tree log_heat watch_caller require_cap reap_on_signa
     *) invalid "$key" 'expected true, false, 1 or 0' ;;
   esac
 done
+setting feedback_to HEAVY_FEEDBACK_TO issue
 setting max_runs HEAVY_MAX_RUNS "$default_runs"
 setting admission HEAVY_ADMISSION full
 setting margin_mb HEAVY_MARGIN_MB 4096
@@ -295,6 +297,7 @@ if [ "${values[swap_max]}" != 0 ]; then
   swap_bytes=$(numfmt --from=iec -- "${values[swap_max]}" 2>/dev/null) || invalid swap_max 'cannot convert size'
   [ "${#swap_bytes}" -le 18 ] || invalid swap_max 'size is too large'
 fi
+case "${values[feedback_to]}" in issue|local) ;; *) invalid feedback_to 'expected issue or local' ;; esac
 case "${values[admission]}" in full|learned) ;; *) invalid admission 'expected full or learned' ;; esac
 [[ "${values[slice]}" =~ ^[abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_]+(-[abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_]+)*\.slice$ ]] || invalid slice 'expected a slice name such as heavy.slice'
 case "${values[slice]}" in app.slice|user.slice|system.slice|background.slice|session.slice) invalid slice 'reserved system slice' ;; esac
@@ -379,7 +382,11 @@ if [ "$report_mode" = feedback ]; then
     [ "${origins[$key]}" != default ] || continue
     case "$key" in state_dir|lock|runlog|slice) ;; policy) changed+=(policy set) ;; *) changed+=("$key" "${values[$key]}") ;; esac
   done
-  for key in HEAVY_RUN_RESERVE_MB HEAVY_SKIP_SYSTEMD; do [ -z "${!key:-}" ] || changed+=("$key" "${!key}"); done
+  for key in HEAVY_RUN_RESERVE_MB HEAVY_SKIP_SYSTEMD; do
+    [ -n "${!key:-}" ] || continue
+    # Nothing has checked these two yet, and any other text in them could be private.
+    if [[ "${!key}" =~ ^[0123456789]{1,10}$ ]]; then changed+=("$key" "${!key}"); else changed+=("$key" invalid); fi
+  done
   entry_json=$(ext jq -cn --arg version "$version" --arg expected "${note[expected]}" --arg actual "${note[actual]}" \
     --arg workaround "${note[workaround]:-}" '
       {ts:(now|todateiso8601),version:$version,expected:$expected,actual:$actual,
@@ -388,6 +395,21 @@ if [ "$report_mode" = feedback ]; then
     (umask 077; exec 7>>"$feedback_file" && flock -w 10 7 && printf '%s\n' "$entry_json" >&7) ||
     { echo "heavy: cannot write feedback to $feedback_file" >&2; exit 75; }
   echo "heavy: feedback saved in $feedback_file; nothing was sent"
+  # Whoever installs heavy can keep reports private for every caller, whatever its settings say.
+  # An unknown location counts as private.
+  own_file=$(ext realpath -e -- "$0" 2>/dev/null) || own_file=
+  if [[ "${values[feedback_to]}" = issue && -n "$own_file" && ! -e "${own_file%/*}/feedback-local" ]]; then
+    # The report is saved, so nothing here may fail the command, not even a closed pipe.
+    (echo 'heavy: to report it, a person checks it for private details, then opens this public issue form and submits it:'
+    # GitHub refuses a long address. The text of a long report is then pasted in.
+    # jq 1.6 leaves parentheses alone, which would end a Markdown link early.
+    ext jq -r 'def enc: @uri | gsub("\\("; "%28") | gsub("\\)"; "%29");
+      "https://github.com/FerMPY/heavy/issues/new?title=" + ("Feedback: " + (.expected | gsub("\\s+"; " ") | .[:80]) | enc) as $form
+      | ("**Expected**\n\n\(.expected)\n\n**Actual**\n\n\(.actual)\n\n**Workaround**\n\n\(.workaround // "none")\n\nheavy \(.version), changed settings: `\(.settings | tojson)`\n") as $text
+      | ($text | enc) as $body
+      | if ($body | length) <= 6000 then "\($form)&body=\($body)" else "\($form)\nThe text is too long for the link. Paste this into the form:\n\n\($text | gsub("(?!\\n)[[:cntrl:]]"; " "))" end' <<< "$entry_json") ||
+      echo 'heavy: cannot show the issue link; the feedback is saved' >&2
+  fi
   exit 0
 fi
 # A log may be a pipe or stderr. Only regular files are readable history.
