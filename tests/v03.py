@@ -15,12 +15,32 @@ ROOT = Path(os.environ['TEST_ROOT'])
 HEAVY = ROOT / 'heavy'
 
 SYSTEMD = r'''#!/usr/bin/env python3
-import os, pathlib, subprocess, sys, time
+import os, pathlib, re, subprocess, sys, time
 for fd in (7,8,9):
     assert not pathlib.Path('/proc/self/fd/'+str(fd)).exists(), 'coordination fd leaked'
-a=sys.argv[1:]; unit=next(x.split('=',1)[1] for x in a if x.startswith('--unit='))
-cmd=a[a.index('--')+1:]
-if unit.endswith('-probe'): sys.exit(subprocess.call(cmd))
+a=sys.argv[1:]; cmd=[]
+if '--' in a: cmd=a[a.index('--')+1:]; a=a[:a.index('--')]
+literal='--expand-environment=no' in a
+# Before version 254 the option is unknown and a scope never expands arguments.
+old=os.environ.get('TEST_OLD_SYSTEMD')
+if old and literal: sys.exit(1)
+if '--version' in a:
+    if os.environ.get('TEST_VERSION_HANG'):
+        print('systemd 25',end='',flush=True); subprocess.call(['sleep','19'])
+    print('systemd '+('252 (252.1)' if old else '262 (262.2)')); sys.exit(0)
+unit=next(x.split('=',1)[1] for x in a if x.startswith('--unit='))
+if unit.endswith('-probe'):
+    with open(os.environ['SYSTEMD_CALLS']+'.probes','a') as f: f.write(' '.join(a)+'\n')
+    if os.environ.get('TEST_PROBE_HANG'): subprocess.call(['sleep','19'])
+    if os.environ.get('TEST_PROBE_FAIL_ONCE') and not os.path.exists('probe-failed'):
+        open('probe-failed','w').close(); sys.exit(1)
+    sys.exit(subprocess.call(cmd))
+if not old and not literal:
+    words=[]
+    for word in cmd:
+        if re.fullmatch(r'\$[A-Za-z_]\w*',word): words+=os.environ.get(word[1:],'').split()
+        else: words.append(re.sub(r'\$\$|\$\{(\w+)\}',lambda m: os.environ.get(m[1],'') if m[1] else '$',word))
+    cmd=words
 base=pathlib.Path(os.environ['TEST_USER_CG'])
 sl=next((x.split('=',1)[1] for x in a if x.startswith('--slice=')), 'app.slice')
 prefix=[]
@@ -34,7 +54,8 @@ if sl!='app.slice':
              if stat.is_file() and (stat.parent/'cgroup.events').read_text().strip()=='populated 1')
     (base/'memory.stat').write_text('anon '+str(anon)+'\n')
 (cg/'memory.peak').write_text('5242880\n')
-with open(os.environ['SYSTEMD_CALLS'],'a') as f: f.write(' '.join(a)+'\n')
+(cg/'memory.max').write_text(os.environ.get('TEST_SCOPE_MAX','104857600')+'\n')
+with open(os.environ['SYSTEMD_CALLS'],'a') as f: f.write(' '.join([*a,'--',*cmd])+'\n')
 rc=subprocess.call(cmd)
 if os.environ.get('TEST_LINGER') != '1':
     (cg/'cgroup.events').write_text('populated 0\n')
@@ -212,6 +233,9 @@ class Scheduler(unittest.TestCase):
         status = json.loads(self.run_heavy('--status', '--json').stdout)
         return next(row['reserve_mb'] for row in status['running'] if row['pid'] == proc.pid)
 
+    def last_run(self):
+        return json.loads((self.p / 'log').read_text().splitlines()[-1])
+
     def learned(self, **extra):
         return {'HEAVY_ADMISSION': 'learned', 'HEAVY_MARGIN_MB': '40'} | extra
 
@@ -223,6 +247,125 @@ class Scheduler(unittest.TestCase):
                     + '\n'
                 )
             f.write('bad json\nnull\n')
+
+    def test_scope_passes_arguments_unchanged(self):
+        args = ['a$$b', '${VALUE}', '$VALUE', '$UNSET', 'x${UNSET}y', '', 'two words', '%n']
+        code = 'import json,sys; print(json.dumps(sys.argv[1:]))'
+        for extra in ({}, {'TEST_OLD_SYSTEMD': '1'}, self.learned()):
+            with self.subTest(extra=extra):
+                result = self.run_heavy('python3', '-c', code, *args, VALUE='outer value', **extra)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), args)
+                self.assertNotEqual(self.last_run()['cap'], 'none')
+
+    def test_failed_probe_never_drops_literal_arguments(self):
+        for extra in ({}, {'TEST_VERSION_HANG': '1'}):
+            with self.subTest(extra=extra):
+                (self.p / 'probe-failed').unlink(missing_ok=True)
+                start = time.monotonic()
+                result = self.run_heavy('printf', '%s', 'a$$b', TEST_PROBE_FAIL_ONCE='1', **extra)
+                self.assertEqual((result.returncode, result.stdout), (0, 'a$$b'), result.stderr)
+                self.assertLess(time.monotonic() - start, 10)
+                self.assertEqual(self.last_run()['cap'], 'none')
+
+    def test_stalled_probe_releases_input(self):
+        producer = subprocess.Popen(['yes'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.addCleanup(producer.kill)
+        start = time.monotonic()
+        subprocess.run(
+            [str(HEAVY), 'true'],
+            env=self.env | {'TEST_PROBE_HANG': '1'},
+            cwd=self.p,
+            stdin=producer.stdout,
+            capture_output=True,
+            timeout=20,
+            check=True,
+        )
+        producer.stdout.close()
+        producer.wait(timeout=5)
+        self.assertLess(time.monotonic() - start, 15)
+
+    def test_stalled_probe_runs_uncapped(self):
+        start = time.monotonic()
+        result = self.run_heavy('printf', 'ran', TEST_PROBE_HANG='1')
+        self.assertEqual((result.returncode, result.stdout), (0, 'ran'), result.stderr)
+        self.assertLess(time.monotonic() - start, 15)
+        self.assertIn('did not answer within 10 s; running uncapped', result.stderr)
+        self.assertEqual(self.last_run()['cap'], 'none')
+        # A timeout says nothing about the option, so there is no second wait.
+        self.assertEqual(len((self.p / 'systemd.calls.probes').read_text().splitlines()), 1)
+
+    def test_require_cap_refuses_uncapped_runs(self):
+        need = {'HEAVY_REQUIRE_CAP': 'true'}
+        for extra in (
+            {'HEAVY_SKIP_SYSTEMD': '1'},
+            {'TEST_PROBE_HANG': '1'},
+            {'TEST_PROBE_FAIL_ONCE': '1'},
+        ):
+            with self.subTest(extra=extra):
+                result = self.run_heavy('touch', 'ran', **need, **extra)
+                self.assertEqual(result.returncode, 69, result.stderr)
+                self.assertIn('require_cap is set', result.stderr)
+                self.assertFalse((self.p / 'ran').exists())
+                self.assertEqual(self.entries(), [])
+        # A capped run, and a run nested in it, start as usual.
+        result = self.run_heavy(str(HEAVY), 'touch', 'ran', **need)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.p / 'ran').exists())
+        # A nested run cannot be capped when the outer run is not.
+        nested = ['env', 'HEAVY_REQUIRE_CAP=1', str(HEAVY), 'touch', 'nested']
+        result = self.run_heavy(*nested, HEAVY_SKIP_SYSTEMD='1')
+        self.assertEqual(result.returncode, 69, result.stderr)
+        self.assertFalse((self.p / 'nested').exists())
+        # Nor when the outer scope has no limit of its own.
+        result = self.run_heavy(*nested, TEST_SCOPE_MAX='max')
+        self.assertEqual(result.returncode, 69, result.stderr)
+        self.assertFalse((self.p / 'nested').exists())
+        # Delegation can disappear while a run waits in line.
+        self.memory(200)
+        first = self.start('first')
+        second = self.launch('second', **need)
+        self.waiting('second', second, 'waiting for memory')
+        (self.app / 'cgroup.controllers').write_text('cpu io\n')
+        self.release('first', first)
+        self.assertEqual(second.wait(timeout=15), 69)
+        self.assertFalse(self.started('second'))
+        self.assertEqual(self.entries(), [])
+        # A scope without the memory controller has no cap either.
+        (self.app / 'cgroup.controllers').write_text('cpu io\n')
+        result = self.run_heavy('touch', 'nested', **need)
+        self.assertEqual(result.returncode, 69, result.stderr)
+        self.assertFalse((self.p / 'nested').exists())
+        self.assertEqual(self.run_heavy('touch', 'nested').returncode, 0)
+
+    def test_commands_that_cannot_start(self):
+        for name, text, mode in [
+            ('no-interpreter', '#!/no/such/interpreter\n', 0o755),
+            ('not-executable', '', 0o644),
+        ]:
+            (self.p / name).write_text(text)
+            (self.p / name).chmod(mode)
+        (self.p / 'directory').mkdir()
+        # The lookup only explains a failed launch. It never prevents one.
+        result = self.run_heavy('python3', '-c', 'print(7)', EXECIGNORE='*/python3')
+        self.assertEqual((result.returncode, result.stdout), (0, '7\n'), result.stderr)
+        for skip in '01':
+            for command, rc in [
+                ('no-such-command', 127),
+                (str(self.p / 'missing'), 127),
+                ('NAME=value', 127),
+                ('directory', 126),
+                (str(self.p / 'not-executable'), 126),
+            ]:
+                with self.subTest(skip=skip, command=command):
+                    result = self.run_heavy(command, HEAVY_SKIP_SYSTEMD=skip)
+                    self.assertEqual(result.returncode, rc, result.stderr)
+                    self.assertEqual(self.last_run()['rc'], rc)
+            # Only systemd-run sees this failure, after the lookup succeeded.
+            result = self.run_heavy(str(self.p / 'no-interpreter'), HEAVY_SKIP_SYSTEMD=skip)
+            # Bash 5.3 reports 126 here and older versions 127.
+            self.assertIn(result.returncode, (1,) if skip == '0' else (126, 127), result.stderr)
+            self.assertEqual(self.last_run()['cap'] == 'none', skip == '1')
 
     def test_learned_percentile_and_short_history(self):
         self.memory(50000)
@@ -1024,6 +1167,7 @@ with open(os.environ['HEAVY_NOTE_FILE'],'w') as f:
             ('swap_max', '1m'),
             ('max_load', 'abc'),
             ('reap_on_signal', 'yes'),
+            ('require_cap', 'yes'),
             ('log_tree', 'yes'),
             ('log_heat', 'yes'),
             ('watch_caller', 'yes'),

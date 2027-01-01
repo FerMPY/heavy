@@ -110,6 +110,7 @@ HEAVY_LOG_COMMANDS    log_commands     false
 HEAVY_LOG_TREE        log_tree         false
 HEAVY_LOG_HEAT        log_heat         false
 HEAVY_WATCH_CALLER    watch_caller     false
+HEAVY_REQUIRE_CAP     require_cap      false
 HEAVY_MAX_RUNS        max_runs         $default_runs
 HEAVY_CGROUP_ROOT     —                /sys/fs/cgroup (test hook)
 HEAVY_SKIP_SYSTEMD    —                0
@@ -172,7 +173,8 @@ Each kind has kind, runs, wait_s (p50/p95/total), duration_s (p50), peak_mb
 and repeats. A repeat counts a success after the first on an unchanged tree.
 
 Exit: command status; 75 when a wait times out or no RAM is left after the reserve;
-64 for usage, invalid settings or policy failure; 65 for policy refusal. Without a user bus, runs uncapped and alone.
+64 for usage, invalid settings or policy failure; 65 for policy refusal. Without a user bus,
+or when it does not answer in 10 s, runs uncapped and alone; require_cap=true exits 69 instead.
 HELP
   exit 0
 fi
@@ -205,7 +207,7 @@ elif [ -f "$config_file" ] && [ -r "$config_file" ]; then
     if [[ "$line" != *=* ]]; then config_warn 'expected key = value'; continue; fi
     trim "${line%%=*}"; key=$trimmed
     case "$key" in
-      state_dir|lock|runlog|mem_max|min_avail_mb|reserve_mb|wait_max_s|log_commands|log_heat|log_tree|watch_caller|max_runs|admission|margin_mb|total_max|slice|policy|pass_max_mb|pass_wait_s|swap_max|max_load|reap_on_signal) ;;
+      state_dir|lock|runlog|mem_max|min_avail_mb|reserve_mb|wait_max_s|log_commands|log_heat|log_tree|watch_caller|require_cap|max_runs|admission|margin_mb|total_max|slice|policy|pass_max_mb|pass_wait_s|swap_max|max_load|reap_on_signal) ;;
       *) config_warn "unknown key: $key"; continue ;;
     esac
     trim "${line#*=}"; value=$trimmed
@@ -260,7 +262,7 @@ setting mem_max HEAVY_MEM_MAX "$default_mem"
 setting min_avail_mb HEAVY_MIN_AVAIL_MB "$default_min"
 setting reserve_mb HEAVY_RESERVE_MB "$default_reserve"
 setting wait_max_s HEAVY_WAIT_MAX_S 1800
-for key in log_commands log_tree log_heat watch_caller reap_on_signal; do
+for key in log_commands log_tree log_heat watch_caller require_cap reap_on_signal; do
   setting "$key" "HEAVY_${key^^}" false
   case "${values[$key]}" in
     true|1) values[$key]=1 ;; false|0) values[$key]=0 ;;
@@ -807,6 +809,16 @@ if [ "$report_mode" = status ]; then
   exit 0
 fi
 
+memory_delegated() {
+  local controllers=
+  IFS= read -r controllers 2>/dev/null < "$app_cg/cgroup.controllers" || true
+  [[ " $controllers " = *' memory '* ]]
+}
+check_cap() {
+  [ "${values[require_cap]}" = 1 ] || return 0
+  echo "heavy: require_cap is set and no memory cap is possible ($1); not running the command" >&2
+  exit 69
+}
 # Check nesting before probing or joining; mutex contention uses the wait budget.
 take_mutex
 if [[ "${HEAVY_RUN:-}" = "$LEDGER/"*.run && "${HEAVY_RUN#"$LEDGER/"}" != */* ]]; then
@@ -820,6 +832,11 @@ if [[ "${HEAVY_RUN:-}" = "$LEDGER/"*.run && "${HEAVY_RUN#"$LEDGER/"}" != */* ]];
       flock -u 8
       exec 7>&- 8>&- 9>&-
       mutex_open=0
+      limit=
+      if [ "$e_unit" != none ]; then
+        IFS= read -r limit 2>/dev/null < "$(slice_path "$e_slice")/$e_unit.scope/memory.max" || :
+      fi
+      [[ "$limit" =~ ^[0123456789]+$ ]] || check_cap 'the outer run has no memory cap'
       run_policy 1
       set -- ${command_args[@]+"${command_args[@]}"}
       echo 'heavy: already inside a heavy run on this lock; running the command directly' >&2
@@ -858,11 +875,10 @@ fi
 info=$(ext jq -nc --arg repo "$repo" --arg kind "$kind" '{repo:$repo,kind:$kind}' 2>/dev/null) || info='{}'
 
 check_destination() {
-  local controllers ancestor limit limit_mb
+  local ancestor limit limit_mb
   mode=exclusive mode_message=
-  controllers=
-  IFS= read -r controllers 2>/dev/null < "$app_cg/cgroup.controllers" || true
-  if [[ " $controllers " != *' memory '* ]]; then
+  if ! memory_delegated; then
+    check_cap 'memory controller not available for user scopes'
     mode_message='memory controller not available for user scopes; running alone'
   else
     mode=budget
@@ -878,9 +894,36 @@ check_destination() {
   fi
 }
 mode=exclusive entry_unit=$unit mode_message=
-if [ "${HEAVY_SKIP_SYSTEMD:-0}" = 1 ] || ! ext systemd-run --user --scope --quiet --unit="$unit-probe" -- true 2>/dev/null; then
+# systemd-run 258 and newer expands dollar signs in a scoped command by default.
+# Before 254 it has neither the option nor the expansion.
+scope_args=(--user --scope --quiet --expand-environment=no)
+probe_scope() {
+  local status=0
+  # In the foreground group, Ctrl-C still ends the probe.
+  ext timeout --foreground -k 1 10 systemd-run "${scope_args[@]}" --unit="$unit-probe" -- true </dev/null >/dev/null 2>&1 || status=$?
+  case "$status" in 124|137) probe_failure='systemd did not answer within 10 s' ;; esac
+  return "$status"
+}
+find_scope() {
+  probe_failure='systemd scope unavailable or skipped'
+  [ "${HEAVY_SKIP_SYSTEMD:-0}" != 1 ] || return 1
+  if probe_scope; then return 0; fi
+  case "$probe_failure" in *answer*) return 1 ;; esac
+  # Drop the option only for a version known to lack it, never on other failures.
+  # Read with a limit: a process left by the query can keep the pipe open.
+  local name='' number='' output complete=0
+  exec {output}< <(ext timeout --foreground -k 1 3 systemd-run --version </dev/null 2>/dev/null)
+  read -t 5 -r name number _ <&"$output" && complete=1
+  wait "$!" || complete=0
+  exec {output}<&-
+  [[ "$complete" = 1 && "$name" = systemd && "$number" =~ ^[123456789][0123456789]{0,3} ]] && (( BASH_REMATCH[0] < 254 )) || return 1
+  scope_args=(--user --scope --quiet)
+  probe_scope
+}
+if ! find_scope; then
+  check_cap "$probe_failure"
   entry_unit=none
-  mode_message='systemd scope unavailable or skipped; running uncapped, still under the lock'
+  mode_message="$probe_failure; running uncapped, still under the lock"
 else
   check_destination
 fi
@@ -1061,6 +1104,8 @@ while :; do
   fi
   if [ -z "$reason" ]; then
     check_caller
+    # Delegation can change while this run waits.
+    if [ "$entry_unit" != none ] && ! memory_delegated; then check_cap 'memory controller not available for user scopes'; fi
     lock_mode=-s; [ "$mode" != exclusive ] || lock_mode=-x
     if flock "$lock_mode" -n 9; then
       if [ "$admission" = learned ] && ! prepare_slice 2>/dev/null; then
@@ -1222,19 +1267,31 @@ if [[ "${values[log_tree]}" = 1 && -n "$common" && -n "$peak_file" ]]; then
   ) 7>&- 8>&- 9>&- 2>/dev/null > "$peak_file.tree" &
   tree_pid=$!
 fi
+# systemd-run exits 1 if the command cannot start. Look before the launch, which
+# always goes ahead, and report 127 or 126 if it then exits 1.
+start_status() (
+  local -x "${inherited[@]}" 2>/dev/null || :
+  found=$(type -P -- "$1") || found=
+  if [[ -n "$found" && -x "$found" ]]; then exit 0; fi
+  if [[ -n "$found" || -d "$1" || ( "$1" = */* && -e "$1" ) ]]; then exit 126; fi
+  exit 127
+)
 start=${EPOCHSECONDS:-$(ext date +%s)}
 export HEAVY_RUN=$entry
-command_started=1 in_command=1
 set +e
+missing=0
+[ "$cap" = none ] || { start_status "$1"; missing=$?; }
+command_started=1 in_command=1
 if [ "$cap" = none ]; then
   run_command "$@"
 else
   slice_args=()
   [ "$entry_slice" = app.slice ] || slice_args=(--slice="$entry_slice")
-  run_command systemd-run --user --scope --quiet --collect --unit="$unit" -p MemoryMax="${cap_mb}M" -p MemorySwapMax="${values[swap_max]}" ${slice_args[@]+"${slice_args[@]}"} -- "$@"
+  run_command systemd-run "${scope_args[@]}" --collect --unit="$unit" -p MemoryMax="${cap_mb}M" -p MemorySwapMax="${values[swap_max]}" ${slice_args[@]+"${slice_args[@]}"} -- "$@"
 fi
 rc=$? in_command=0
 end=$(ext date +%s)
+if [ "$rc" = 1 ] && [ "$missing" != 0 ]; then rc=$missing; fi
 trap '' PIPE
 # Post-command failures cannot change the completed command's status.
 finish_entry
