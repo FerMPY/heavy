@@ -1,4 +1,5 @@
 #!/usr/bin/env -S -u SHELLOPTS -u BASHOPTS bash
+# shellcheck shell=bash
 # Run builds under a memory budget.
 # Children never inherit the lock. Command text is private unless explicitly enabled.
 set -euo pipefail
@@ -114,7 +115,10 @@ plus 10%, clamped to 2048 MB..mem_max. Under 5 samples uses min(8192, mem_max).
 Alone, require min_avail_mb and cap at min(mem_max, available - reserve_mb).
 With peers, leave margin_mb after unused reservations and this run's reserve.
 All learned reserves must fit the verified slice, counting higher actual usage.
-A missing limit falls back to full. Key-only waiters do not block other keys.
+Total credit for learned peers is limited to readable slice anonymous memory.
+Slice setup times out after 3 s per manager call. Failure retries full admission
+in app.slice, exclusively under a limited ancestor.
+Key-only waiters do not block other keys. Mutex waits get at least 2 s in total.
 Passing requires both size limits and the memory-blocked head's pass_wait_s.
 
 Policy: absolute executable, called once in cwd, no locks, stdin /dev/null, 10 s.
@@ -128,11 +132,15 @@ labels for repo, kind and keys. The last scalar wins. See examples/policy.sh.
 
 Changes in 0.3
 Full admission remains the default. Enable watch_caller to drop abandoned waiters.
-0.2.1 sees the full cap of each live 0.3 run. It can sweep an orphan outside
-app.slice, losing its keys and reservation. Upgrade before enabling learned mode.
+Run heavy directly (env -S) to strip SHELLOPTS and BASHOPTS before Bash starts.
+Without a scope, a killed wrapper's keys and exclusivity last until the direct
+command exits. Descendants left behind are outside that protection.
+0.2.1 sees the full cap of each live 0.3 run. It can sweep orphans outside
+app.slice or without a scope, losing their claims. Upgrade all wrappers first.
 Set max_load to limit starts beside peers. reap_on_signal stops leftover scope
 processes on command status 129..192. Enable log_heat for ten-second sampling
 or log_tree for a best-effort worktree hash. JSON notes are limited to 16 KB.
+Use a regular log file or a pipe with a reader.
 
 Reports require jq. With --json, status returns version 1 and two arrays:
   {"version":1,"running":[],"waiting":[]}

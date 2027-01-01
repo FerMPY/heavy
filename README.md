@@ -11,7 +11,9 @@ Linux, Bash 4 or newer, util-linux `flock`, coreutils with `env -S` and `awk`. I
 or newer for the run log, learned admission, policies, status and summary. Plain
 runs still work without jq and print a log warning. Git enables worktree grouping
 and tree fingerprints.
-Run the executable directly. It removes `SHELLOPTS` and `BASHOPTS` before starting Bash, so neither reaches the policy or command.
+
+Run the executable directly. It removes `SHELLOPTS` and `BASHOPTS` before
+starting Bash, so neither reaches the policy or command.
 
 Memory caps need a systemd user session and cgroup v2 with memory delegation.
 Without an available scope, commands run alone under the lock. Sampling
@@ -60,8 +62,8 @@ timeout or no RAM left after the reserve returns 75. Invalid usage, settings or
 policy output return 64. A policy refusal returns 65.
 Signals sent to the wrapper alone (HUP, QUIT, PIPE, USR1, USR2, TERM and INT)
 leave the claim in place until the foreground command finishes. TERM and INT
-then exit 143 and 130. A busy admission mutex gets at least a two-second grace
-period, even with a shorter wait limit.
+then exit 143 and 130. A busy admission mutex gets at least two seconds in
+total, even with a shorter wait limit. Each retry fits the remaining budget.
 
 ## How runs share memory
 
@@ -87,7 +89,7 @@ bookkeeping mutex is released before commands start.
 
 Size `mem_max` for one command to make room for parallel work, for example
 `HEAVY_MEM_MAX=2G heavy npm test`. Choose a count limit for CPU contention as well.
-`HEAVY_MAX_RUNS=1` restores serial runs. If a wrapper is killed while its command
+`HEAVY_MAX_RUNS=1` restores serial runs. If a wrapper is killed while its scoped command
 runs, its running entry becomes an orphan: it keeps its reservation, count limit
 and exclusivity until its scope empties. Wait and timeout messages name blocking
 orphans with `; orphaned: <unit>.scope`. End one with
@@ -121,9 +123,11 @@ it. Explicit reserves bypass the history clamp. Full admission always reserves
 its full effective cap.
 
 Beside another capped run, a learned run starts when
-`MemAvailable - sum(unused reservations) - R >= margin_mb`. A learned peer's
-unused reservation is `max(0, reserve_mb - anon_mb)` from its scope's
-`memory.stat`. Missing or unreadable anon counts as zero. A full or 0.2.1 peer
+`MemAvailable - sum(unused reservations) - R >= margin_mb`. Heavy subtracts
+`min(reserve_mb, anon_mb)` from each learned peer's reservation, using the
+scope's `memory.stat`. It caps the total subtraction at the slice's own `anon`
+reading so that memory moving between scopes only counts once.
+A missing or unreadable reading counts as zero. A full or 0.2.1 peer
 reserves its whole cap. Both admission modes account for these same reservations.
 Heavy reads MemAvailable before and after reading peer usage and uses the
 lower value. Alone, a learned run needs `min_avail_mb` free and gets the smaller
@@ -140,9 +144,11 @@ single reservation or that run will wait.
 
 Heavy checks the memory controller, slice limit and parent slices. If it cannot
 establish the limit, it warns and retries full admission in `app.slice`.
-Only runtime properties change. If several commands exceed their reservations
-together, the kernel can kill work. With mixed settings, full runs remain outside
-the learned slice.
+It rechecks that destination and runs exclusively if it lacks the memory
+controller or has a limited ancestor. Each slice setup call gets three seconds
+plus one second for forced termination. Only runtime properties change.
+If several commands exceed their reservations together, the kernel can kill
+work. With mixed settings, full runs remain outside the learned slice.
 
 ### Passing and exclusive keys
 
@@ -162,13 +168,15 @@ Waiting claims disappear when their owner dies. A running orphan keeps its keys
 until its scope empties. Normal owner exit releases keys, including when a
 command leaves background processes behind, as with reservations.
 
-Without a user bus, `kill -9` of the wrapper loses its exclusivity and keys
-even if the command is still alive. No scope remains to track that command.
+Without a scope, heavy records the direct command's PID and start time beside
+the entry. If the wrapper dies, the command keeps its exclusivity and keys until
+it exits. Children that outlive the command are outside this protection.
 
 Detached waiters continue by default. With `watch_caller=true`, waiting
 wrappers check their caller's process identity, including zombie state
 and process start time. If the caller dies, the waiter leaves within a polling
-interval (about two seconds), including while the ledger mutex is busy.
+interval (about two seconds) while queued or waiting on the ledger mutex.
+During slice setup, heavy checks again before publishing the running entry.
 A caller that can't be seen at the start, such as one outside a container's PID
 namespace, isn't watched.
 Commands already running keep their normal lifetime.
@@ -310,14 +318,17 @@ generic word classifier uses `integration`, `test`, `lint`, `typecheck`,
 
 ## Logs and holder
 
-The state directory holds `heavy-runs.jsonl`. Each completed run retains
+The state directory holds `heavy-runs.jsonl`.
+The log must be a regular file or a pipe with a reader.
+Each completed run retains
 `ts`, `cwd`, `prog`, `rc`, `secs`, `peak_mb`, `avail_mb_at_start`, `cap`,
 `effective_cap_mb`, `wait_secs`, `runs_at_start`, and `held_mb_at_start`. New fields
 include `kind`, `repo`, `reserve_mb`, `passed`, `min_avail_mb`, `max_temp_c`,
 `throttled_ms`, and `tree`.
 
 `wait_secs` counts the admission wait in whole seconds. `runs_at_start` counts
-other running jobs and `held_mb_at_start` sums their unused reservations.
+other running jobs. `held_mb_at_start` sums reservations after applying the
+slice limit on anonymous memory credit.
 `reserve_mb` is the run reservation (distinct from the free-memory setting of
 the same name). `passed` means this run bypassed a memory-blocked queue head.
 `prog` is the first command word's basename; uncapped runs
@@ -345,7 +356,7 @@ same heat. A disappearing cgroup can also leave the last sampled peak.
 By default `tree` is null. With `log_tree=true`, fingerprinting runs alongside
 the command with `GIT_OPTIONAL_LOCKS=0` and a five-second timeout. It can
 observe edits made by the command. Heavy releases admission claims before
-waiting for the result. `tree` is a 12-character git hash of HEAD,
+waiting for the sampler or fingerprint result. `tree` is a 12-character git hash of HEAD,
 the binary diff against HEAD (staged
 and unstaged), and untracked names, sizes and modification times. It is null
 outside git or if fingerprinting fails. Fingerprinting covers the entire worktree
@@ -375,7 +386,8 @@ Log-lock contention waits up to 10 seconds; a timeout skips that append and warn
 dead entries. It lists running and waiting runs with repo, kind, reserve, age
 since queue arrival, and the last waiting reason (up to one poll old). It neither
 runs a policy nor probes systemd. Missing or empty state gives an empty snapshot. Bad
-unlocked entries are swept, and a corrupt live entry appears as an exclusive run.
+unlocked entries are swept. An entry that cannot be opened or a live entry
+that cannot be parsed blocks admission as an exclusive run.
 Status waits up to five seconds for the mutex, returning 75 if busy, and
 formats the snapshot after unlocking. Metadata absent from 0.2.1 entries
 is null or `unknown`. A legacy waiter's reservation is null.
@@ -472,9 +484,10 @@ Without the systemd user bus, the wrapper reports that it runs uncapped and keep
 the lock alone. `HEAVY_SKIP_SYSTEMD=1` explicitly selects that behavior. Capped
 runs use `MemoryMax` and `MemorySwapMax=swap_max`, default zero. Nonzero swap is
 opt-in and is not included in reservations.
-With `reap_on_signal=true`, a command status 129..192 also stops its scope,
-reaping remaining processes before releasing its entry. Explicit exits in that
-range are indistinguishable from signal statuses and receive the same treatment.
+With `reap_on_signal=true`, a command status 129..192 stops its scope if it
+still contains processes, even if the wrapper received the signal too.
+Explicit exits in that range are indistinguishable from signal statuses
+and receive the same treatment.
 A signal to the wrapper alone does not trigger reaping.
 The default leaves leftovers running as before. A stop failure warns and preserves
 the command status. Exit 137 prints the cap and sampled peak, or
@@ -591,6 +604,8 @@ The scope probe is not refreshed during a long admission wait.
    add eight fields and optional notes add `note`. Status and summary offer versioned JSON.
    Only the reports, policy, learned admission and logging need jq.
    A run killed for memory no longer leaves a failed user unit behind.
+   Heavy strips inherited Bash option variables before startup and keeps the
+   claim of a surviving uncapped command until that command exits.
 3. **Mixed 0.2.1/0.3 machines share one lock and FIFO tickets.** The first ledger
    line remains exactly version 1 with the full effective cap. 0.2.1 conservatively
    reserves that full cap even for a learned run. 0.3 counts 0.2.1 as full. Live
@@ -604,10 +619,12 @@ The scope probe is not refreshed during a long admission wait.
    wrapper is killed with SIGKILL, a 0.2.1 sweeper can delete its still-populated
    entry in another slice. That loses its reservation, keys, count limit and
    exclusivity from the ledger, while the scope and slice kernel caps remain.
-   0.3 alone tracks these orphans correctly. During an update, avoid killing
-   learned wrappers, stop their scopes before invoking old wrappers, or keep
-   `admission=full` until all wrappers are upgraded. No cgroup aliases or extra
-   compatibility scopes are created.
+   0.2.1 also ignores uncapped command PIDs and can sweep their entries,
+   losing exclusivity and keys. Upgrade all wrappers before relying on this
+   protection. During an update, avoid killing learned wrappers, stop their
+   scopes before invoking old wrappers, or keep `admission=full` until all
+   wrappers are upgraded. No cgroup aliases or extra compatibility scopes
+   are created.
 
 ## Changes in 0.2.1
 
