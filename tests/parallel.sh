@@ -558,7 +558,7 @@ PY
     pids+=("$!")
   done
   for pid in "${pids[@]}"; do ended_ok "$pid"; done
-  jq -se 'length == 8 and all(.[]; (.cmd|length)>100000 and (keys|length)==13)' "$HEAVY_RUNLOG"
+  jq -se 'length == 8 and all(.[]; (.cmd|length)>100000 and (keys|length)==21)' "$HEAVY_RUNLOG"
   ;;
 17)
   for value in 08 -1 abc 10000000000; do
@@ -583,7 +583,7 @@ PY
   ;;
 18)
   expect_rc 0 "$heavy" true
-  jq -se 'last.wait_secs == 0 and last.runs_at_start == 0 and last.held_mb_at_start == 0 and (last|keys|length)==12' "$HEAVY_RUNLOG"
+  jq -se 'last.wait_secs == 0 and last.runs_at_start == 0 and last.held_mb_at_start == 0 and (last|keys|length)==20' "$HEAVY_RUNLOG"
   start_holder HEAVY_MAX_RUNS=1
   blocked_pair 'waiting for a run slot'
   jq -se 'last.wait_secs >= 2 and last.runs_at_start == 0 and last.held_mb_at_start == 0' "$HEAVY_RUNLOG"
@@ -631,7 +631,7 @@ assert re.findall(r'^\s*write_entry (\w+)',s,re.M) == ['running']
 assert 'write_entry waiting 0' in s
 finish=s.split('finish_entry() {',1)[1].split('\ncleanup() {',1)[0]
 assert finish.index('exec 9>&-') < finish.index('flock -u 8')
-after=s.split('rc=$?\nend=$(ext date +%s)',1)[1]
+after=s.split('rc=$? in_command=0\nend=$(ext date +%s)',1)[1]
 assert after.index('\nfinish_entry\n') < after.index('peak_json=null')
 PYTHON
   ;;
@@ -722,7 +722,7 @@ while time.monotonic()<deadline: time.sleep(.02)'
   test -f "$TEST_TMP/r1.end"; test -f "$TEST_TMP/r2.end"
   exec 5>&-
   ended_ok "$r1"; ended_ok "$r2"
-  jq -se 'length == 2 and all(.[]; .rc == 0 and (keys|length)==12)' "$HEAVY_RUNLOG"
+  jq -se 'length == 2 and all(.[]; .rc == 0 and (keys|length)==20)' "$HEAVY_RUNLOG"
   ;;
 16c)
   exec 5>>"$HEAVY_RUNLOG"; flock -x 5

@@ -9,12 +9,12 @@ export HEAVY_STATE_DIR=$XDG_STATE_HOME/heavy
 secret=$'printf "%s" "TOKEN=secret"\ntrue'
 check 'quoted multiline command runs' expect_rc 0 "$heavy" bash -c "$secret"
 log=$HEAVY_STATE_DIR/heavy-runs.jsonl
-check 'exact JSON contract keys' jq -e 'keys == (["ts","cwd","prog","rc","secs","peak_mb","avail_mb_at_start","cap","effective_cap_mb","wait_secs","runs_at_start","held_mb_at_start"]|sort)' "$log"
+check 'exact JSON contract keys' jq -e 'keys == (["ts","cwd","prog","rc","secs","peak_mb","avail_mb_at_start","cap","effective_cap_mb","wait_secs","runs_at_start","held_mb_at_start","kind","repo","reserve_mb","passed","min_avail_mb","max_temp_c","throttled_ms","tree"]|sort)' "$log"
 check 'program basename and uncapped fields' jq -e '.prog == "bash" and .rc == 0 and .cap == "none" and .peak_mb == null' "$log"
 check 'no secret or command text' bash -c '! grep -E "secret|TOKEN|printf" "$1"' _ "$log"
 export HEAVY_LOG_COMMANDS=true
 check 'command logging enabled' expect_rc 0 "$heavy" bash -c "$secret"
-check 'command is valid JSON and preserved exactly' jq -se --arg cmd "bash -c $secret" 'last.cmd == $cmd and (last|keys|length) == 13' "$log"
+check 'command is valid JSON and preserved exactly' jq -se --arg cmd "bash -c $secret" 'last.cmd == $cmd and (last|keys|length) == 21' "$log"
 export HEAVY_LOG_COMMANDS=false
 check 'command status propagated' expect_rc 23 "$heavy" bash -c 'exit 23'
 check 'nonzero status logged' jq -se 'last.rc == 23' "$log"
@@ -206,7 +206,7 @@ check 'numeric logging exact command' jq -se --arg cmd "bash -c $secret" 'last.c
 check 'double dash command' expect_rc 0 "$heavy" -- "$TEST_SANDBOX/bin/true"
 check 'double dash prog basename' jq -se 'last.prog == "true"' "$XDG_STATE_HOME/heavy/heavy-runs.jsonl"
 check 'double dash requires command' expect_rc 64 "$heavy" --
-check 'version exact' bash -c 'test "$("$1" --version)" = "heavy 0.2.1"' _ "$heavy"
+check 'version exact' bash -c 'test "$("$1" --version)" = "heavy 0.3.0"' _ "$heavy"
 check 'help exits zero' expect_rc 0 "$heavy" --help
 for setting in CONFIG STATE_DIR LOCK RUNLOG MEM_MAX MIN_AVAIL_MB RESERVE_MB WAIT_MAX_S LOG_COMMANDS SKIP_SYSTEMD MAX_RUNS CGROUP_ROOT; do
   check "help lists HEAVY_$setting" grep -Fq "HEAVY_$setting" "$TEST_TMP/out"
@@ -249,7 +249,8 @@ printf 'populated 0\nfrozen 0\n' > "$cg/cgroup.events"
 exit "$rc"
 STUB
 check 'capped status 137' expect_rc 137 env HEAVY_SKIP_SYSTEMD=0 "$heavy" bash -c 'sleep 1.2; exit 137'
-check 'cap kill diagnostic' grep -Eq 'killed at the [0-9]+ MB cap \(peak 5 MB\)' "$TEST_TMP/err"
+check 'cap kill diagnostic' grep -Eq 'exit 137.*[0-9]+ MB cap \(peak 5 MB\)' "$TEST_TMP/err"
+check 'kill causes include per-run cap and slice' grep -Eq 'cap.*slice.*another kill' "$TEST_TMP/err"
 check 'sampled peak logged' jq -se 'last.peak_mb == 5 and last.rc == 137' "$XDG_STATE_HOME/heavy/heavy-runs.jsonl"
 check 'sampler ran with fd 9 closed' bash -c 'test -f "$1" && test ! -e "$2"' _ "$SAMPLER_SEEN" "$SAMPLER_FD_LEAK"
 check 'scope swap and memory flags' grep -Eq -- '-p MemoryMax=[0-9]+M -p MemorySwapMax=0 --' "$SYSTEMD_CALLS"
@@ -337,7 +338,7 @@ readme_commands() {
     test -L "$HOME/.local/bin/heavy"
     test "$(realpath "$HOME/.local/bin/heavy")" = "$PWD/heavy"
     export PATH="$HOME/.local/bin:$PATH"
-    test "$(heavy --version)" = "heavy 0.2.1"
+    test "$(heavy --version)" = "heavy 0.3.0"
     mkdir -p "$HOME/.local/bin"
     ln -sf "$PWD/heavy" "$HOME/.local/bin/heavy"
     heavy npm test

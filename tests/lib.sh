@@ -65,7 +65,7 @@ repo_init() {
 
 # Run against $heavy with the calling suite's uncapped or capped fixture.
 stderr_checks() {
-  local path label log_keys='["ts","cwd","prog","rc","secs","peak_mb","avail_mb_at_start","cap","effective_cap_mb","wait_secs","runs_at_start","held_mb_at_start"]'
+  local path label log_keys='["ts","cwd","prog","rc","secs","peak_mb","avail_mb_at_start","cap","effective_cap_mb","wait_secs","runs_at_start","held_mb_at_start","kind","repo","reserve_mb","passed","min_avail_mb","max_temp_c","throttled_ms","tree"]'
   stderr_runlog() {
     local path=$1 transport=$2 rc=0
     if [ "$transport" = pipe ]; then
