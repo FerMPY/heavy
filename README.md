@@ -57,7 +57,10 @@ The wrapper prints the effective cap and, when necessary, who holds the lock or
 how much memory it is waiting for. It returns the command's status. A wait
 timeout or no RAM left after the reserve returns 75. Invalid usage, settings or
 policy output return 64. A policy refusal returns 65.
-TERM and INT exit 143 and 130 after cleanup.
+Signals sent to the wrapper alone (HUP, QUIT, PIPE, USR1, USR2, TERM and INT)
+leave the claim in place until the foreground command finishes. TERM and INT
+then exit 143 and 130. A busy admission mutex gets at least a two-second grace
+period, even with a shorter wait limit.
 
 ## How runs share memory
 
@@ -107,9 +110,10 @@ margin_mb = 4096
 max_runs = 2
 ```
 
-The reservation `R` is the nearest-rank 80th percentile of `peak_mb` from the last 60 logged runs of the same `repo` and `kind` that lasted
+Heavy reads the last 2 MiB of the log. It estimates `R` from the nearest-rank
+80th percentile of `peak_mb` for the latest 60 matching `repo` and `kind` runs lasting
 at least 2 seconds, plus 10% rounded up to a whole MB. It is clamped to
-`min(mem_max, max(2048, estimate))`. With fewer than 5 samples, heavy uses
+`min(mem_max, max(2048, estimate))`. With fewer than 5 samples or a failed read, heavy uses
 `min(8192, mem_max)`. Bad JSON lines and invalid or missing peaks are skipped.
 `HEAVY_RUN_RESERVE_MB` overrides the estimate for one run. A policy can also supply
 it. Explicit reserves bypass the history clamp. Full admission always reserves
@@ -120,36 +124,48 @@ Beside another capped run, a learned run starts when
 unused reservation is `max(0, reserve_mb - anon_mb)` from its scope's
 `memory.stat`. Missing or unreadable anon counts as zero. A full or 0.2.1 peer
 reserves its whole cap. Both admission modes account for these same reservations.
-Alone, learned admission needs `min_avail_mb` free. Its cap stays `mem_max`, even
-when caps add up to more than physical RAM.
+Heavy reads MemAvailable before and after reading peer usage and uses the
+lower value. Alone, a learned run needs `min_avail_mb` free and gets the smaller
+of `mem_max` and available memory minus `reserve_mb`. Beside peers, its cap
+is `mem_max`.
 
-All learned runs use a shared user slice, `heavy.slice` by default. Heavy sets
-its `MemoryMax` to `total_max`, default MemTotal minus `margin_mb`, using
-`systemctl --user set-property --runtime`. No permanent unit file is installed.
-If the slice limit cannot be set, the run says so and falls back to full
-admission in `app.slice`. Use the same slice and slice settings for runs sharing a
-lock. Choose a dedicated slice because the limit affects every process in it.
-The kernel can kill work if several runs outgrow their reserves together. A
-nonpositive default limit on a small machine also triggers full admission.
+The first learned run sets its dedicated user slice's runtime `MemoryMax` at
+admission under the ledger mutex. The defaults are `heavy.slice` and MemTotal
+minus `margin_mb`. New arrivals use the live slice and its kernel limit, with a
+warning if their settings differ. A run must fit both budgets. In the slice,
+its reservation plus the larger of reservation or anonymous usage for each
+learned peer must fit under `memory.max`. Choose a limit large enough for a
+single reservation or that run will wait.
+
+Heavy checks the memory controller, slice limit and parent slices. If it cannot
+establish the limit, it warns and retries full admission in `app.slice`.
+Only runtime properties change. If several commands exceed their reservations
+together, the kernel can kill work. With mixed settings, full runs remain outside
+the learned slice.
 
 ### Passing and exclusive keys
 
 `pass_max_mb=0` disables passing. Otherwise, while the first eligible waiter is
 short of memory and a slot is available, a later fitting run with
-`R <= pass_max_mb` may start. The window closes `pass_wait_s` seconds after that
-head first became short of memory and stays closed until it starts or dies. A
-contender rechecks the head against the current memory, slots and keys under the
+`R` at or below both runs' `pass_max_mb` may start. The head's `pass_wait_s`
+window opens at its first memory shortage. The window stays closed after expiry until
+the head starts or dies. A contender rechecks the head against the current memory, slots and keys under the
 same ledger mutex. If the head now fits, it goes first. Eligible passers keep
 ticket order, and runs that cannot pass keep their FIFO order. Legacy 0.2.1
 waiters cannot grant passing because their entries lack the required metadata.
 
-A policy can attach any number of exclusive keys. Commands with a common key
-never overlap. A waiter blocked solely by a key does not hold up later work.
+A policy can attach any number of exclusive keys. A conflict message names
+the holder's PID or the orphan's unit. Only one run can hold a given key.
+A waiter blocked solely by a key does not hold up later work.
 Waiting claims disappear when their owner dies. A running orphan keeps its keys
 until its scope empties. Normal owner exit releases keys, including when a
 command leaves background processes behind, as with reservations.
 
-Waiting wrappers check their caller's process identity, including zombie state
+Without a user bus, `kill -9` of the wrapper loses its exclusivity and keys
+even if the command is still alive. No scope remains to track that command.
+
+Detached waiters continue by default. With `watch_caller=true`, waiting
+wrappers check their caller's process identity, including zombie state
 and process start time. If the caller dies, the waiter leaves within a polling
 interval (about two seconds), including while the ledger mutex is busy.
 A caller that can't be seen at the start, such as one outside a container's PID
@@ -170,11 +186,14 @@ not override config values. `heavy --help` prints this machine's derived default
 | Run log | `HEAVY_RUNLOG` | `runlog` | `<state dir>/heavy-runs.jsonl` |
 | Memory cap | `HEAVY_MEM_MAX` | `mem_max` | `min(10G, MemTotal/2)` |
 | Free memory needed in full mode or alone, MB | `HEAVY_MIN_AVAIL_MB` | `min_avail_mb` | `min(6144, MemTotal/4)` |
-| Reserve kept free in full mode, MB | `HEAVY_RESERVE_MB` | `reserve_mb` | `min(1536, MemTotal/16)` |
+| Reserve kept free in full mode or alone, MB | `HEAVY_RESERVE_MB` | `reserve_mb` | `min(1536, MemTotal/16)` |
 | Wait limit, seconds | `HEAVY_WAIT_MAX_S` | `wait_max_s` | `1800` for the whole admission wait |
 | Runs at once, 0 = unlimited | `HEAVY_MAX_RUNS` | `max_runs` | `max(1, nproc / 4)`; 1 below 8 CPUs or if nproc fails |
 | Cgroup root (test hook) | `HEAVY_CGROUP_ROOT` | — | `/sys/fs/cgroup` |
 | Log command text | `HEAVY_LOG_COMMANDS` | `log_commands` | `false` |
+| Log a worktree fingerprint | `HEAVY_LOG_TREE` | `log_tree` | `false` |
+| Sample thermal sensors | `HEAVY_LOG_HEAT` | `log_heat` | `false` |
+| Leave the queue when the caller dies | `HEAVY_WATCH_CALLER` | `watch_caller` | `false` |
 | Skip user-bus probe and scope | `HEAVY_SKIP_SYSTEMD` | — | `0` |
 | Admission rule | `HEAVY_ADMISSION` | `admission` | `full` (opt in with `learned`) |
 | Learned reserve override, MB | `HEAVY_RUN_RESERVE_MB` | — | history estimate, or policy reserve |
@@ -191,7 +210,7 @@ not override config values. `heavy --help` prints this machine's derived default
 The defaults use MemTotal in whole MB. With MemTotal of 24576 MB or more, for
 example a 32 GB machine, they are 10G, 6144 MB and 1536 MB. An 8 GB laptop gets
 approximately half its RAM as the cap, a quarter as the start threshold, and a
-sixteenth as the reserve. In full mode with no peers, the actual cap is the smaller
+sixteenth as the reserve. With no peers, the actual cap is the smaller
 of the configured cap and free memory minus the reserve. With any running
 reservation, including an orphan, the cap is exactly the configured cap.
 `nproc` honours CPU affinity and `OMP_NUM_THREADS`.
@@ -231,8 +250,10 @@ numeric limits are 0 or up to ten ASCII decimal digits without leading zeros.
 `mem_max` and `total_max` round down to whole MB. `max_load` accepts a nonnegative
 number with up to three decimal places. Use a dedicated `slice` name ending in
 `.slice` with ASCII letters, digits or underscores and optional hyphen-separated
-components.
-`reap_on_signal` accepts the same boolean forms as `log_commands`. A nonzero
+components. The system slices `app.slice`, `session.slice`, `user.slice`,
+`system.slice` and `background.slice` are reserved.
+`reap_on_signal`, `watch_caller`, `log_tree` and `log_heat` accept the same
+boolean forms as `log_commands`. A nonzero
 `max_load` prevents starting beside a running entry at or above that one-minute
 load. An otherwise eligible solo run can still start.
 Converted memory caps longer than 18 decimal digits are rejected as too large.
@@ -245,8 +266,11 @@ MemTotal exits 64 immediately. `NODE_OPTIONS` defaults to
 Keep machine and project rules in an executable outside this repository. Set
 `policy=/absolute/path/to/policy` or `HEAVY_POLICY`. Heavy calls it once before
 joining the queue, in the run's cwd, with the original command arguments. The
-policy inherits the environment and receives no coordination descriptors. Its
-stdout must be empty or contain NUL-terminated `name=value` records.
+policy receives the caller's environment with the documented overrides, no
+coordination descriptors and `/dev/null` as stdin. Heavy reads its output through
+a pipe until EOF. The policy and all output writers have 10 seconds to finish
+or heavy exits 64. Sending TERM to the wrapper cancels the policy.
+Stdout must be empty or contain NUL-terminated `name=value` records.
 
 | Record | Meaning |
 | --- | --- |
@@ -262,12 +286,15 @@ A scalar repeated record uses its last value. Keys accumulate. Empty arguments
 are allowed except as the command name. Policy caps override config/environment
 caps. `HEAVY_RUN_RESERVE_MB` overrides the policy reserve. Exit 0 proceeds and
 forwards stderr notices. Exit 65 refuses without joining the queue, returns 65,
-and forwards stderr as the reason. Every other exit, unknown record, bad value,
+and forwards stderr or prints a one-line reason if the policy was silent.
+Every other exit, unknown record, bad value,
 or missing final NUL returns 64. Invalid output is never partially applied.
 
 Nested calls run the policy too, with `HEAVY_NESTED=1` (top-level calls receive
-`0`). They validate the protocol, but apply only `arg=` and refusal, preserving
-the parent's cap, keys, reservation and log. Policy argument replacement does not
+`0`). They honor `arg=` and refusal. If a nested policy requests a key the
+outer run does not hold, heavy exits 65. Start that command outside the outer
+run. A nested `alone=1` prints a warning. The parent's cap, keys, reservation
+and log stay in effect. Policy argument replacement does not
 reclassify the original command. Set `kind=` to change that label.
 
 [`examples/policy.sh`](examples/policy.sh) serializes local database migrations,
@@ -277,7 +304,8 @@ checkout and adapt it for your machine.
 Without a policy, the repo name is the basename of the git common directory's
 parent, so worktrees share history. Outside git it is the cwd's basename. The
 generic word classifier uses `integration`, `test`, `lint`, `typecheck`,
-`install`, `build`, or `other`, with integration taking precedence.
+`install`, `build`, or `other`, with integration taking precedence. A script word like
+`test:integration` matches, while a package name like `integration-utils` does not.
 
 ## Logs and holder
 
@@ -294,14 +322,18 @@ the same name). `passed` means this run bypassed a memory-blocked queue head.
 `prog` is the first command word's basename; uncapped runs
 have `cap: "none"`. Runs without a peak sample have `peak_mb: null`. Enable
 `HEAVY_LOG_COMMANDS=1` to also include `cmd`, which can expose secrets in command
-arguments. Heavy exports a per-run `HEAVY_NOTE_FILE` path to the command. If it
-writes a single JSON object to a regular file there, heavy includes it as `note`.
+arguments. Heavy exports `HEAVY_NOTE_FILE` pointing to a private file (mode 0600)
+or `/dev/null` if storage is unavailable. Write one JSON object of at most
+16 KiB there to include it as `note`. Heavy warns and drops larger notes.
 Other content, pipes and symlinks are ignored. Nested commands
 share the parent's note path. Both command logging and notes can expose secrets.
 Log, note and sensor failures never replace the command's exit status.
 
-Memory availability and temperatures are sampled at the ends and once per second
-while the command runs. `min_avail_mb` is the lowest observed MemAvailable.
+Heavy samples memory at the ends and once per second during a run.
+`min_avail_mb` is the lowest observed MemAvailable. Sample storage is best
+effort. The sampler exits when its owner dies and later runs clean up stale files.
+By default both heat fields are null and heavy skips sensor reads.
+`log_heat=true` enables readings at the ends and every ten seconds.
 `max_temp_c` is the highest readable thermal-zone or hwmon temperature in Celsius.
 `throttled_ms` is the largest increase of any readable per-CPU core/package
 `*_throttle_total_time_ms` counter during the run, avoiding double-counting the
@@ -309,7 +341,11 @@ same package across CPUs. Unavailable temperature or thermal counters yield
 null. These are machine-wide thermal readings. Parallel runs can observe the
 same heat. A disappearing cgroup can also leave the last sampled peak.
 
-`tree` is a 12-character git hash of HEAD, the binary diff against HEAD (staged
+By default `tree` is null. With `log_tree=true`, fingerprinting runs alongside
+the command with `GIT_OPTIONAL_LOCKS=0` and a five-second timeout. It can
+observe edits made by the command. Heavy releases admission claims before
+waiting for the result. `tree` is a 12-character git hash of HEAD,
+the binary diff against HEAD (staged
 and unstaged), and untracked names, sizes and modification times. It is null
 outside git or if fingerprinting fails. Fingerprinting covers the entire worktree
 even when invoked in a subdirectory. It skips untracked file contents, so matching
@@ -339,7 +375,9 @@ dead entries. It lists running and waiting runs with repo, kind, reserve, age
 since queue arrival, and the last waiting reason (up to one poll old). It neither
 runs a policy nor probes systemd. Missing or empty state gives an empty snapshot. Bad
 unlocked entries are swept, and a corrupt live entry appears as an exclusive run.
-Metadata absent from 0.2.1 entries is null or `unknown`.
+Status waits up to five seconds for the mutex, returning 75 if busy, and
+formats the snapshot after unlocking. Metadata absent from 0.2.1 entries
+is null or `unknown`. A legacy waiter's reservation is null.
 
 The JSON format has its own version. This example uses version 1.
 
@@ -372,7 +410,8 @@ first attempt), or `unknown` for legacy entries. A corrupt live entry has null
 metadata, `admission: "exclusive"`, and `reason: "corrupt"`.
 
 `heavy --summary [days] [--json]` reads the run log, defaulting to the last 7 days.
-Use `0` to include all history. It skips bad lines, accepts `wait_secs`, `wait_s` and
+Use `0` to include all history, even rows without a timestamp. It skips
+bad lines, accepts `wait_secs`, `wait_s` and
 `waited_s` (in that order), and groups old entries without a kind under `other`.
 Percentiles use nearest rank. Missing peaks yield null percentiles. This example
 uses version 1.
@@ -408,6 +447,7 @@ uses version 1.
     {
       "repo": "demo",
       "kind": "test",
+      "prog": "npm",
       "tree": "012345abcdef",
       "successful_runs": 2,
       "repeats": 1
@@ -419,7 +459,8 @@ uses version 1.
 `over_reserve` counts known peaks strictly above a known reservation. Heat has
 the maximum recorded temperature and sum of known thermal deltas. Both are null
 when absent. `repeats` counts successful (`rc=0`) runs after the first success for
-the same repo/kind/tree, independent of queue passing (`passed`). Empty
+the same repo/kind/prog/tree (`prog` is null when missing), independent of
+queue passing (`passed`). Empty
 history has empty `kinds` and `repeats` arrays and null heat fields. Neither report
 includes command text or policy keys. Clients should check `version` and accept
 additional object fields.
@@ -433,9 +474,11 @@ opt-in and is not included in reservations.
 With `reap_on_signal=true`, a command status 129..192 also stops its scope,
 reaping remaining processes before releasing its entry. Explicit exits in that
 range are indistinguishable from signal statuses and receive the same treatment.
+A signal to the wrapper alone does not trigger reaping.
 The default leaves leftovers running as before. A stop failure warns and preserves
 the command status. Exit 137 prints the cap and sampled peak, or
-"peak unknown" when no sample is available.
+"peak unknown" when no sample is available. Possible causes include the run
+cap, the shared slice limit and another kill signal.
 Inside containers, only the client process is capped, not a separate container's
 processes.
 
@@ -543,9 +586,9 @@ The scope probe is not refreshed during a long admission wait.
 1. Learned admission, aggregate slice caps, bounded passing, policy programs,
    exclusive keys, load gating, configurable swap and signal reaping are opt-in.
    With no new settings, admission and command behavior follow 0.2.1.
-2. Waiting wrappers leave when their caller dies. Log records add eight fields and
-   optional notes add `note`. Status and summary offer versioned JSON. Only the
-   reports, policy, learned admission and logging need jq.
+2. Caller watching, worktree hashes and heat sampling are opt-in. Log records
+   add eight fields and optional notes add `note`. Status and summary offer versioned JSON.
+   Only the reports, policy, learned admission and logging need jq.
 3. **Mixed 0.2.1/0.3 machines share one lock and FIFO tickets.** The first ledger
    line remains exactly version 1 with the full effective cap. 0.2.1 conservatively
    reserves that full cap even for a learned run. 0.3 counts 0.2.1 as full. Live
@@ -619,7 +662,8 @@ bash tests/manual/systemd.sh
 ```
 
 It uses a unique private slice, config, state and lock. Two 64 MB scopes share a
-256 MB slice. The test checks the kernel OOM and slice counters to confirm that
+256 MB slice. The test first verifies that a second reservation exceeding the
+remaining slice budget waits. It checks the kernel OOM and slice counters to confirm that
 one command exceeded its own cap while its peer stayed alive. It cleans
 up only its private slice and reports exit 77 if no user bus is available.
 `HEAVY_LOADAVG` and `HEAVY_SYSFS_ROOT` redirect load and sensor reads in tests;
