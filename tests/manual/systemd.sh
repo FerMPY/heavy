@@ -21,6 +21,15 @@ export HEAVY_RUNLOG=$check_tmp/runs.jsonl HEAVY_ADMISSION=learned HEAVY_TOTAL_MA
 export HEAVY_MEM_MAX=64M HEAVY_RUN_RESERVE_MB=16 HEAVY_MARGIN_MB=32 HEAVY_MIN_AVAIL_MB=0
 export HEAVY_MAX_RUNS=2 HEAVY_WAIT_MAX_S=15 HEAVY_SWAP_MAX=0
 printf '# Private acceptance configuration.\n' > "$HEAVY_CONFIG"
+literal=$("$root/heavy" bash -c 'NAME=inner; printf "%s|" "${NAME}" "$@"' _ 'a$$b' '$HOME' '${HOME}' 2>/dev/null)
+[ "$literal" = 'inner|a$$b|$HOME|${HOME}|' ] || { echo "arguments changed: $literal"; exit 1; }
+rc=0; "$root/heavy" "$check_tmp/missing" 2>/dev/null || rc=$?
+[ "$rc" = 127 ] || { echo "missing command exited $rc"; exit 1; }
+rc=0; "$root/heavy" "$HEAVY_CONFIG" 2>/dev/null || rc=$?
+[ "$rc" = 126 ] || { echo "non-executable command exited $rc"; exit 1; }
+grep -q '"cap":"none"' "$HEAVY_RUNLOG" && { echo 'a check ran without a scope'; exit 1; }
+rm -f "$HEAVY_RUNLOG"
+echo 'scope: arguments literal, missing command rc=127, non-executable rc=126'
 python3 - "$root/heavy" "$check_tmp" <<'PY'
 import json
 import os

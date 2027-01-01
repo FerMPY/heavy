@@ -59,7 +59,8 @@ No arguments prints `usage: heavy <command...>` and exits 64.
 The wrapper prints the effective cap and, when necessary, who holds the lock or
 how much memory it is waiting for. It returns the command's status. A wait
 timeout or no RAM left after the reserve returns 75. Invalid usage, settings or
-policy output return 64. A policy refusal returns 65.
+policy output return 64. A policy refusal returns 65. With `require_cap`, a run
+that cannot be capped returns 69.
 Signals sent to the wrapper alone (HUP, QUIT, PIPE, USR1, USR2, TERM and INT)
 leave the claim in place until the foreground command finishes. TERM and INT
 then exit 143 and 130. A busy admission mutex gets at least two seconds in
@@ -204,6 +205,7 @@ not override config values. `heavy --help` prints this machine's derived default
 | Log a worktree fingerprint | `HEAVY_LOG_TREE` | `log_tree` | `false` |
 | Sample thermal sensors | `HEAVY_LOG_HEAT` | `log_heat` | `false` |
 | Leave the queue when the caller dies | `HEAVY_WATCH_CALLER` | `watch_caller` | `false` |
+| Refuse a run that cannot be capped | `HEAVY_REQUIRE_CAP` | `require_cap` | `false` |
 | Skip user-bus probe and scope | `HEAVY_SKIP_SYSTEMD` | — | `0` |
 | Admission rule | `HEAVY_ADMISSION` | `admission` | `full` (opt in with `learned`) |
 | Learned reserve override, MB | `HEAVY_RUN_RESERVE_MB` | — | history estimate, or policy reserve |
@@ -500,7 +502,11 @@ To fix a report: reproduce it in a test, fix it here, release it, then update th
 ## Sandboxes and shared machines
 
 Without the systemd user bus, the wrapper reports that it runs uncapped and keeps
-the lock alone. `HEAVY_SKIP_SYSTEMD=1` explicitly selects that behavior. Capped
+the lock alone. It does the same when the user manager does not answer within 10
+seconds. `HEAVY_SKIP_SYSTEMD=1` explicitly selects that behavior.
+With `require_cap=true`, a run that cannot have a memory cap exits 69 before its
+command starts, including when memory delegation is missing or the outer run is
+uncapped. Capped
 runs use `MemoryMax` and `MemorySwapMax=swap_max`, default zero. Nonzero swap is
 opt-in and is not included in reservations.
 With `reap_on_signal=true`, a command status 129..192 stops its scope if it
@@ -613,6 +619,17 @@ Never delete the ledger by hand while runs are active:
 doing so loses their reservations and can admit too many runs. A wrapper killed
 between launching a scope and its directory appearing can also lose its reservation.
 The scope probe is not refreshed during a long admission wait.
+
+## Unreleased
+
+1. A scoped command receives its arguments unchanged. systemd 258 and newer
+   replaced `$$`, `${NAME}` and `$NAME` in them before the command started.
+2. The scope probe gives up after 10 seconds and the run continues uncapped and
+   alone. Before, a stalled user manager held every new run.
+3. A scoped command that does not exist exits 127, and a file without execute
+   permission exits 126, as uncapped commands do. Both exited 1. A script whose
+   interpreter is missing still exits 1 in a scope.
+4. `require_cap` refuses a run that cannot be capped. It is off by default.
 
 ## Changes in 0.3
 
