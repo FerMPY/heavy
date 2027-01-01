@@ -1541,8 +1541,10 @@ printf 'key=db\0'""",
             {'SHELLOPTS': 'noglob', 'BASHOPTS': ''},
         ]:
             with self.subTest(options=options):
+                (self.p / 'policy.env').unlink(missing_ok=True)
                 r = self.run_heavy('env', HEAVY_POLICY=pol, **options)
                 self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn('HEAVY_RUN=', r.stdout)
                 for output in (r.stdout, (self.p / 'policy.env').read_text()):
                     self.assertNotRegex(output, r'(?m)^(SHELLOPTS|BASHOPTS)=')
 
