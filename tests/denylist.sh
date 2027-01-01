@@ -4,14 +4,14 @@ source "$(dirname "$(realpath -- "$0")")/lib.sh" denylist
 hook=$TEST_ROOT/githooks/denylist-check
 literal=zz"corp"
 mkdir -p "$TEST_TMP/cfg"
-printf '# fixture literal\n%s\n' "$literal" > "$TEST_TMP/cfg/denylist"
-unset AW_DENYLIST
-export AW_CONFIG=$TEST_TMP/cfg/machine.toml
+printf '# fixture literal\n%s\n' "$literal" > "$TEST_TMP/cfg/private-names"
+unset PRIVATE_NAMES
+export XDG_CONFIG_HOME=$TEST_TMP/cfg
 repo_init "$TEST_TMP/repo"
 cd "$TEST_TMP/repo"
 printf 'see %s notes\n' "${literal^^}" > b.txt
 git add b.txt
-check 'literal from config-relative denylist' expect_rc 1 "$hook" staged
+check 'literal from the default list' expect_rc 1 "$hook" staged
 check 'literal output masked' bash -c '! grep -iq "$1" "$2" && grep -q "machine denylist literal" "$2"' _ "$literal" "$TEST_TMP/err"
 git reset -q --hard
 git mv README.md "$literal-notes.txt"
@@ -57,14 +57,14 @@ check 'tracked working tree scanned' expect_rc 1 "$hook" tree
 printf 'alternate\n' > "$TEST_TMP/alternate-denylist"
 printf 'alternate\n' > clean.txt
 git add clean.txt
-check 'explicit machine denylist wins' expect_rc 1 env AW_DENYLIST="$TEST_TMP/alternate-denylist" "$hook" staged
+check 'explicit machine denylist wins' expect_rc 1 env PRIVATE_NAMES="$TEST_TMP/alternate-denylist" "$hook" staged
 # README hook setup is exercised in a fixture repository, never this checkout.
 git reset -q --hard
 ln -s "$TEST_ROOT/githooks" githooks
 git config core.hooksPath githooks
 mkdir -p "$HOME/.config"
-printf '%s\n' "$literal" > "$HOME/.config/private-denylist"
-export AW_DENYLIST="$HOME/.config/private-denylist"
+printf '%s\n' "$literal" > "$HOME/.config/private-names"
+unset XDG_CONFIG_HOME
 check 'README contributing scan' expect_rc 0 githooks/denylist-check tree
 head_before=$(git rev-parse HEAD)
 printf '%s\n' "$literal" > blocked.txt

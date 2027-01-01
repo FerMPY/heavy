@@ -725,12 +725,12 @@ up only its private slice and reports exit 77 if no user bus is available.
 `HEAVY_LOADAVG` and `HEAVY_SYSFS_ROOT` redirect load and sensor reads in tests;
 normal values are `/proc/loadavg` and `/sys`.
 
-Enable the repository's denylist hooks and point them at your own private list
-of literal names, one per line (comments start with `#`):
+Enable the repository's denylist hooks. They read your own private list of literal
+names from `~/.config/private-names`, one per line (comments start with `#`).
+`PRIVATE_NAMES` can name another file.
 
 ```bash
 git config core.hooksPath githooks
-export AW_DENYLIST="$HOME/.config/private-denylist"
 githooks/denylist-check tree
 ```
 
