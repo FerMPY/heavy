@@ -257,7 +257,6 @@ else
 fi
 if [ "${values[admission]}" = learned ]; then
   command -v jq >/dev/null || { echo 'heavy: learned admission requires jq' >&2; exit 64; }
-  [ "$slice_mb" -gt 0 ] || invalid total_max 'slice limit must be at least 1 MB; lower margin_mb'
 fi
 LOCK=${values[lock]}; RUNLOG=${values[runlog]}
 MIN_AVAIL_MB=${values[min_avail_mb]}; RESERVE_MB=${values[reserve_mb]}; WAIT_MAX_S=${values[wait_max_s]}
@@ -282,9 +281,10 @@ run_command() {
 if [ -n "$report_mode" ]; then
   command -v jq >/dev/null || { echo 'heavy: status and summary require jq' >&2; exit 64; }
 fi
+# A log may be a pipe or stderr. Only regular files are readable history.
+history_file=/dev/null
+if [ -f "$RUNLOG" ] && [ -r "$RUNLOG" ]; then history_file=$RUNLOG; fi
 if [ "$report_mode" = summary ]; then
-  history_file=/dev/null
-  [ ! -f "$RUNLOG" ] || [ ! -r "$RUNLOG" ] || history_file=$RUNLOG
   report=$(ext jq -Rn --argjson days "$summary_days" --argjson now "$(ext date +%s)" '
     def p($q): if length==0 then null else sort | .[((length*$q|ceil)-1)] end;
     def numbers: map(select(type=="number"));
@@ -479,6 +479,17 @@ scope_live() {
   } 2>/dev/null
   return 1
 }
+# Insert into the caller's ticket-ordered arrays. Paths may contain newlines.
+insert_ticket() {
+  local i=${#ordered[@]}
+  while (( i > 0 && tickets[i-1] > e_ticket )); do
+    ordered[i]=${ordered[i-1]}
+    tickets[i]=${tickets[i-1]}
+    i=$((i - 1))
+  done
+  ordered[i]=$1
+  tickets[i]=$e_ticket
+}
 sweep() {
   local path fd live
   orphaned=()
@@ -498,7 +509,7 @@ sweep() {
   done
 }
 rewrite_holder() {
-  local path line failed=0 i previous ordered_count=0
+  local path line failed=0
   local -a ordered=() tickets=()
   # Only callers holding both the run lock and mutex call this function.
   ext rm -f -- "$HOLDER" 2>/dev/null || failed=1
@@ -506,15 +517,7 @@ rewrite_holder() {
     # Sort with Bash arrays so whitespace and newlines in lock paths stay literal.
     for path in "$LEDGER"/*.run; do
       if parse_entry "$path" && [ "$e_state" = running ]; then
-        i=$ordered_count
-        while [ "$i" -gt 0 ]; do
-          previous=$((i - 1))
-          [ "${tickets[$previous]}" -gt "$e_ticket" ] || break
-          ordered[$i]=${ordered[$previous]}; tickets[$i]=${tickets[$previous]}
-          i=$previous
-        done
-        ordered[$i]=$path; tickets[$i]=$e_ticket
-        ordered_count=$((ordered_count + 1))
+        insert_ticket "$path"
       fi
     done
     for path in ${ordered[@]+"${ordered[@]}"}; do
@@ -605,6 +608,7 @@ take_mutex() {
   local before grace
   while :; do
     before=$SECONDS; grace=2
+    if [ "$((WAIT_MAX_S - waited))" = 1 ]; then grace=1; fi
     if flock -w "$grace" 8; then
       waited=$((waited + SECONDS - before)); check_caller; return 0
     fi
@@ -685,12 +689,13 @@ if [ "$admission" = learned ]; then
   else
     # Nearest-rank p80, then ten percent, rounded up to a whole MB.
     run_reserve=$(ext jq -Rn --arg repo "$repo" --arg kind "$kind" --argjson cap "$run_reserve" '
-      [inputs | fromjson? | objects | select(.repo == $repo and .kind == $kind)
-       | select((.secs|type)=="number" and .secs>=2 and (.peak_mb|type)=="number" and .peak_mb>=0)]
-      | .[-60:] | map(.peak_mb) | sort
+      reduce (inputs | fromjson? | objects | select(.repo == $repo and .kind == $kind)
+        | select((.secs|type)=="number" and .secs>=2 and (.peak_mb|type)=="number" and .peak_mb>=0)
+        | .peak_mb) as $peak ([]; (. + [$peak])[-60:])
+      | sort
       | if length<5 then ([8192,$cap]|min)
         else .[((length*0.8|ceil)-1)]*11/10|ceil|([.,2048]|max)|([.,$cap]|min) end
-    ' 2>/dev/null < "$RUNLOG") || run_reserve=$((run_reserve < 8192 ? run_reserve : 8192))
+    ' 2>/dev/null < "$history_file") || run_reserve=$((run_reserve < 8192 ? run_reserve : 8192))
   fi
 fi
 info=$(ext jq -nc --arg repo "$repo" --arg kind "$kind" '{repo:$repo,kind:$kind}' 2>/dev/null) || info='{}'
@@ -718,7 +723,7 @@ else
   fi
 fi
 if [ "$admission" = learned ]; then
-  if [ "$mode" = budget ] && ext systemctl --user set-property --runtime "${values[slice]}" "MemoryMax=${slice_mb}M" 2>/dev/null; then
+  if [ "$mode" = budget ] && [ "$slice_mb" -gt 0 ] && ext systemctl --user set-property --runtime "${values[slice]}" "MemoryMax=${slice_mb}M" 2>/dev/null; then
     entry_slice=${values[slice]}
   else
     echo 'heavy: learned slice limit unavailable; falling back to full admission' >&2
@@ -769,7 +774,7 @@ evaluate_candidate() {
       else
         candidate_reason=memory; candidate_message="waiting for memory: $effective of $candidate_need MB free ($avail_start MB available, $held MB held by $reservers other run(s))"
       fi
-    elif [ "$n" -gt 0 ] && ext awk -v current_load="$load_start" -v limit="$e_load" 'BEGIN {exit !(limit>0 && current_load>=limit)}'; then
+    elif [ "$n" -gt 0 ] && [ "$e_load" != 0 ] && LC_ALL=C ext awk -v current_load="$load_start" -v limit="$e_load" 'BEGIN {exit !(limit>0 && current_load>=limit)}'; then
       candidate_reason=load; candidate_message="waiting for load: $load_start at or above $e_load"
     else
       for key in ${e_keys[@]+"${e_keys[@]}"}; do
@@ -780,24 +785,25 @@ evaluate_candidate() {
     fi
   fi
 }
+# A single rule for this ticket and every earlier potential passer.
+can_pass() {
+  [[ "$head_reason" == memory || "$head_reason" == solo_memory ]] &&
+    [[ -z "$candidate_reason" ]] && (( !earlier_passer && e_passmax > 0 &&
+      e_reserve <= e_passmax && head_since > 0 && now < head_since + e_passwait ))
+}
 declare -A running_keys=()
 last_reason='' next_message=0
 while :; do
   take_mutex
   sweep
-  parse_entry "$entry" || { echo 'heavy: own run entry is corrupt' >&2; exit 75; }
   n=0 held=0 reservers=0 older=0 exclusive=0 count_limit=0
   orphan_units='' orphan_exclusive=
-  running_keys=() waiting_paths=() waiting_tickets=()
+  running_keys=() ordered=() tickets=()
   for path in "$LEDGER"/*.run; do
+    [ "$path" != "$entry" ] || continue
     if ! parse_entry "$path"; then n=$((n + 1)); exclusive=1; continue; fi
     if [ "$e_state" = waiting ]; then
-      # Ticket order cannot use filename order (10 sorts before 2).
-      i=${#waiting_paths[@]}
-      while [ "$i" -gt 0 ] && [ "${waiting_tickets[$((i - 1))]}" -gt "$e_ticket" ]; do
-        waiting_paths[$i]=${waiting_paths[$((i - 1))]}; waiting_tickets[$i]=${waiting_tickets[$((i - 1))]}; i=$((i - 1))
-      done
-      waiting_paths[$i]=$path; waiting_tickets[$i]=$e_ticket
+      if [ "$e_ticket" -lt "$ticket" ]; then insert_ticket "$path"; fi
     elif [ "$e_state" = running ]; then
       n=$((n + 1)); [ "$e_mode" != exclusive ] || exclusive=1
       for key in ${e_keys[@]+"${e_keys[@]}"}; do running_keys[$key]=1; done
@@ -817,22 +823,20 @@ while :; do
     fi
   done
   avail_start=$(ext avail_mb) || { echo "heavy: invalid MemAvailable in $meminfo (HEAVY_MEMINFO)" >&2; exit 64; }
-  load_start=$(ext awk 'NR==1 && $1 ~ /^[0123456789]+(\.[0123456789]+)?$/ {print $1; exit}' "${HEAVY_LOADAVG:-/proc/loadavg}" 2>/dev/null) || load_start=0
-  load_start=${load_start:-0}
+  read -r load_start _ 2>/dev/null < "${HEAVY_LOADAVG:-/proc/loadavg}" || load_start=0
+  [[ "$load_start" =~ ^[0123456789]+(\.[0123456789]+)?$ ]] || load_start=0
   effective=$((avail_start - held))
   now=$(ext date +%s)
-  head='' head_reason='' head_since=0 earlier_passer=0
-  for path in ${waiting_paths[@]+"${waiting_paths[@]}"}; do
-    [ "$path" != "$entry" ] || break
+  head_reason='' head_since=0 earlier_passer=0
+  for path in ${ordered[@]+"${ordered[@]}"}; do
     parse_entry "$path" || continue
     evaluate_candidate
     # A waiter blocked solely by a key lends no queue priority to that key.
     [ "$candidate_reason" != key ] || continue
     older=$((older + 1))
-    if [ -z "$head" ]; then
-      head=$path head_reason=$candidate_reason head_since=$e_since
-    elif [ -z "$candidate_reason" ] && [ "$e_passmax" -gt 0 ] && [ "$e_reserve" -le "$e_passmax" ] &&
-         [ "$head_since" -gt 0 ] && [ "$now" -lt "$((head_since + e_passwait))" ]; then
+    if [ "$older" = 1 ]; then
+      head_reason=$candidate_reason head_since=$e_since
+    elif can_pass; then
       earlier_passer=1
     fi
   done
@@ -840,14 +844,7 @@ while :; do
   evaluate_candidate
   reason=$candidate_reason message=$candidate_message cap_mb=$candidate_cap
   if [ "$older" -gt 0 ]; then
-    can_pass=0
-    case "$head_reason" in
-      memory|solo_memory)
-        if [ -z "$reason" ] && [ "${values[pass_max_mb]}" -gt 0 ] && [ "$run_reserve" -le "${values[pass_max_mb]}" ] &&
-           [ "$head_since" -gt 0 ] && [ "$now" -lt "$((head_since + values[pass_wait_s]))" ] && [ "$earlier_passer" = 0 ]; then can_pass=1; fi
-        ;;
-    esac
-    if [ "$can_pass" = 1 ]; then passed=true
+    if can_pass; then passed=true
     else reason=line; message="waiting in line behind $older earlier run(s)"; fi
   else
     case "$reason" in memory|solo_memory) [ "$pass_since" != 0 ] || pass_since=$now ;; esac
@@ -900,7 +897,9 @@ while :; do
   delay=$((WAIT_MAX_S - waited)); [ "$delay" -le 2 ] || delay=2
   ext sleep "$delay"; waited=$((waited + delay))
 done
-if [ "$reservers" = 0 ]; then
+if [ "$admission" = learned ]; then
+  echo "heavy: effective cap $cap_mb MB ($avail_start MB available, $held MB held, $run_reserve MB learned reserve, ${values[margin_mb]} MB margin)" >&2
+elif [ "$reservers" = 0 ]; then
   echo "heavy: effective cap $cap_mb MB ($avail_start MB available, $RESERVE_MB MB reserved)" >&2
 else
   echo "heavy: effective cap $cap_mb MB ($avail_start MB available, $held MB held by $reservers other run(s), $RESERVE_MB MB reserved)" >&2
