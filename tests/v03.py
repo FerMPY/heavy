@@ -1351,6 +1351,7 @@ with open(os.environ['HEAVY_NOTE_FILE'],'w') as f:
         self.assertFalse({'state_dir', 'lock', 'runlog', 'slice'} & set(rows[0]['settings']))
         self.assertNotIn(str(self.p), json.dumps(rows))
         self.assertIn('workaround: c', self.run_heavy('--feedback').stdout)
+        self.assertEqual(len(self.run_heavy('--feedback').stdout.splitlines()), 7)
 
     def test_status_mutex_timeout(self):
         ledger = self.p / 'lock.runs'
@@ -1614,6 +1615,45 @@ printf 'key=db\0'""",
         self.release('a', p)
         self.release('b', q)
 
+    def test_transfer_above_the_reservation(self):
+        # The readings of both peers describe different moments; only the slice total is right.
+        opts = self.learned(HEAVY_MEM_MAX='96M', HEAVY_RUN_RESERVE_MB='48')
+        p = self.start('a', **opts)
+        q = self.start('b', **opts)
+        sl = self.user / 'heavy.slice'
+        (sl / 'memory.stat').write_text(f'anon {96 * 1048576}\n')
+        stats = list(sl.glob('*.scope/memory.stat'))
+        self.assertEqual(len(stats), 2)
+        for seen, avail, limit in ((96, 104, None), (0, 4096, 160)):
+            with self.subTest(seen=seen):
+                for stat in stats:
+                    stat.write_text(f'anon {seen * 1048576}\n')
+                if limit:
+                    (sl / 'memory.max').write_text(f'{limit * 1048576}\n')
+                self.memory(avail)
+                r = self.run_heavy('true', **(opts | dict(HEAVY_RUN_RESERVE_MB='64')), HEAVY_WAIT_MAX_S='0')
+                self.assertEqual(r.returncode, 75, r.stderr)
+        self.release('a', p)
+        self.release('b', q)
+
+    def test_memory_drops_during_slice_setup(self):
+        opts = self.learned(HEAVY_MEM_MAX='96M', HEAVY_RUN_RESERVE_MB='64', HEAVY_MIN_AVAIL_MB='80')
+        self.memory(128)
+        p = self.launch('late', cmd=['touch', 'ran'], **opts, TEST_HOLD_PREP='1', HEAVY_WAIT_MAX_S='2')
+        self.await_(lambda: (self.p / 'preparing').exists())
+        self.memory(30)
+        (self.p / 'prepared').touch()
+        self.assertEqual(p.wait(timeout=15), 75)
+        self.assertFalse((self.p / 'ran').exists())
+
+    def test_globbing_disabled_by_bash_env(self):
+        env = self.p / 'noglob'
+        env.write_text('set -f\n')
+        p = self.start('owner', HEAVY_MAX_RUNS='1')
+        r = self.run_heavy('true', BASH_ENV=str(env), HEAVY_WAIT_MAX_S='0')
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.release('owner', p)
+
     def test_ignored_term_cannot_block_finish(self):
         for skip in ('0', '1'):
             with self.subTest(skip=skip):
@@ -1664,6 +1704,20 @@ printf 'key=db\0'""",
         calls = self.p / 'systemctl.calls'
         self.assertIn('stop ' + unit + '.scope', calls.read_text() if calls.exists() else '')
         self.assertEqual(self.entries(), [])
+
+    def test_signal_after_the_command_keeps_its_status(self):
+        date = self.bin / 'date'
+        date.write_text('#!/bin/bash\nif [ -e both.release ]; then touch dating; while ! [ -e dated ]; do sleep .02; done; fi\n'
+                        'exec /usr/bin/date "$@"\n')
+        date.chmod(0o755)
+        p = self.start('both', HEAVY_REAP_ON_SIGNAL='1', TEST_LINGER='1', TEST_SIGNAL='15')
+        unit = self.entry(p).read_text().splitlines()[0].split()[8]
+        (self.p / 'both.release').touch()
+        self.await_(lambda: (self.p / 'dating').exists())
+        p.send_signal(signal.SIGTERM)
+        (self.p / 'dated').touch()
+        self.assertEqual(p.wait(timeout=6), 143)
+        self.assertIn('stop ' + unit + '.scope', (self.p / 'systemctl.calls').read_text())
 
     def test_signal_skips_empty_scope(self):
         p = self.start('clean', HEAVY_REAP_ON_SIGNAL='1', TEST_SIGNAL='15', TEST_SLICE_FAIL='1')

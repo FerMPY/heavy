@@ -3,6 +3,7 @@
 # Run builds under a memory budget.
 # Children never inherit the lock. Command text is private unless explicitly enabled.
 set -euo pipefail
+set +f # BASH_ENV can turn globbing off, which would hide every ledger entry.
 exec 7>&- 8>&- 9>&-
 # Bash can open the script read-only on a closed fd 2; unwritable fd 2 counts as closed.
 stderr_closed=0
@@ -365,7 +366,7 @@ if [ "$report_mode" = feedback ]; then
     [ -e "$feedback_file" ] || exit 0
     if [ "$json_output" = 1 ]; then ext jq -Rc 'fromjson? | objects' < "$feedback_file"
     else
-      ext jq -Rr 'fromjson? | objects | "\(.ts)  heavy \(.version)\n  expected: \(.expected)\n  actual: \(.actual)",
+      ext jq -Rr 'fromjson? | objects | map_values(if type=="string" then gsub("[[:cntrl:]]+";" ") else . end) | "\(.ts)  heavy \(.version)\n  expected: \(.expected)\n  actual: \(.actual)",
         (.workaround // empty | "  workaround: \(.)")' < "$feedback_file"
     fi
     exit
@@ -376,6 +377,7 @@ if [ "$report_mode" = feedback ]; then
     [ "${origins[$key]}" != default ] || continue
     case "$key" in state_dir|lock|runlog|slice) ;; policy) changed+=(policy set) ;; *) changed+=("$key" "${values[$key]}") ;; esac
   done
+  for key in HEAVY_RUN_RESERVE_MB HEAVY_SKIP_SYSTEMD; do [ -z "${!key:-}" ] || changed+=("$key" "${!key}"); done
   entry_json=$(ext jq -cn --arg version "$version" --arg expected "${note[expected]}" --arg actual "${note[actual]}" \
     --arg workaround "${note[workaround]:-}" '
       {ts:(now|todateiso8601),version:$version,expected:$expected,actual:$actual,
@@ -998,7 +1000,7 @@ count_peer() {
       active_slice=$e_slice
       used=$((used + (e_reserve > anon ? e_reserve : anon)))
       debit=$e_reserve
-      credit=$((credit + (e_reserve < anon ? e_reserve : anon)))
+      credit=$((credit + (e_reserve < anon ? e_reserve : anon))) sampled=$((sampled + anon))
     fi
     held=$((held + debit)); reservers=$((reservers + 1))
   fi
@@ -1008,15 +1010,18 @@ last_reason='' next_message=0 warned_slice=0
 while :; do
   take_mutex
   require_memory; avail_start=$available
-  active_slice='' budget='' used=0 credit=0
+  active_slice='' budget='' used=0 credit=0 sampled=0
   n=0 held=0 reservers=0 older=0 exclusive=0 count_limit=0
   orphan_units='' orphan_exclusive=
   running_keys=() ordered=() tickets=()
   sweep poll
   if [ -n "$active_slice" ]; then
-    # A page can move between scope samples. Credit it at most once across the slice.
+    # Memory can move between the scope samples. The slice's own total shows
+    # what was counted twice, which gives no credit, or missed, which is used.
     read_anon "$(slice_path "$active_slice")/memory.stat"
-    held=$((held - (credit < anon ? credit : anon)))
+    (( sampled <= anon )) || credit=$((credit - sampled + anon))
+    (( sampled >= anon )) || used=$((used + anon - sampled))
+    held=$((held - (credit > 0 ? credit : 0)))
     require_memory
     (( available >= avail_start )) || avail_start=$available
     if ! slice_limit "$active_slice" 2>/dev/null; then
@@ -1062,6 +1067,16 @@ while :; do
         fallback; passed=false
         flock -u 9; flock -u 8
         continue
+      fi
+      if [[ "$admission" = learned && -z "$active_slice" ]]; then
+        # Slice setup can take seconds. Decide again on the memory free now.
+        require_memory; avail_start=$available effective=$((available - held))
+        evaluate_candidate; cap_mb=$candidate_cap
+        if [ -n "$candidate_reason" ]; then
+          passed=false
+          flock -u 9; flock -u 8
+          continue
+        fi
       fi
       running=1 wait_reason=none
       [ "$admission" != full ] || run_reserve=$cap_mb
@@ -1218,9 +1233,8 @@ else
   [ "$entry_slice" = app.slice ] || slice_args=(--slice="$entry_slice")
   run_command systemd-run --user --scope --quiet --collect --unit="$unit" -p MemoryMax="${cap_mb}M" -p MemorySwapMax="${values[swap_max]}" ${slice_args[@]+"${slice_args[@]}"} -- "$@"
 fi
-rc=$?
+rc=$? in_command=0
 end=$(ext date +%s)
-in_command=0
 trap '' PIPE
 # Post-command failures cannot change the completed command's status.
 finish_entry

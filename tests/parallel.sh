@@ -631,7 +631,7 @@ assert re.findall(r'^\s*write_entry (\w+)',s,re.M) == ['running']
 assert 'write_entry waiting 0' in s
 finish=s.split('finish_entry() {',1)[1].split('\ncleanup() {',1)[0]
 assert finish.index('exec 9>&-') < finish.index('flock -u 8')
-after=s.split('rc=$?\nend=$(ext date +%s)',1)[1]
+after=s.split('rc=$? in_command=0\nend=$(ext date +%s)',1)[1]
 assert after.index('\nfinish_entry\n') < after.index('peak_json=null')
 PYTHON
   ;;

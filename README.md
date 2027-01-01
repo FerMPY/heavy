@@ -125,8 +125,8 @@ its full effective cap.
 Beside another capped run, a learned run starts when
 `MemAvailable - sum(unused reservations) - R >= margin_mb`. Heavy subtracts
 `min(reserve_mb, anon_mb)` from each learned peer's reservation, using the
-scope's `memory.stat`. It caps the total subtraction at the slice's own `anon`
-reading so that memory moving between scopes only counts once.
+scope's `memory.stat`. It compares their sum with the slice's own `anon` reading, so
+memory that moves between scopes during the readings is neither credited twice nor missed.
 A missing or unreadable reading counts as zero. A full or 0.2.1 peer
 reserves its whole cap. Both admission modes account for these same reservations.
 Heavy reads MemAvailable before and after reading peer usage and uses the
@@ -170,7 +170,8 @@ command leaves background processes behind, as with reservations.
 
 Without a scope, heavy records the direct command's PID and start time beside
 the entry. If the wrapper dies, the command keeps its exclusivity and keys until
-it exits. Children that outlive the command are outside this protection.
+it exits. Children that outlive the command are outside this protection, and so
+is a contender in another PID namespace, which can't see the command.
 
 Detached waiters continue by default. With `watch_caller=true`, waiting
 wrappers check their caller's process identity, including zombie state
