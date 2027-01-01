@@ -1636,6 +1636,12 @@ printf 'key=db\0'""",
         self.assertIn('stop ' + unit + '.scope', calls.read_text() if calls.exists() else '')
         self.assertEqual(self.entries(), [])
 
+    def test_signal_skips_empty_scope(self):
+        p = self.start('clean', HEAVY_REAP_ON_SIGNAL='1', TEST_SIGNAL='15', TEST_SLICE_FAIL='1')
+        self.release('clean', p, 143)
+        self.assertNotIn('cannot stop', (self.p / 'clean.err').read_text())
+        self.assertFalse((self.p / 'systemctl.calls').exists())
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

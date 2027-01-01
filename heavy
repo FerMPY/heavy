@@ -620,7 +620,7 @@ finish_entry() {
   # Bash runs deferred traps after the foreground command returns. Cleanup by
   # the owner therefore always removes its entry; SIGKILL leaves a real orphan.
   if [ "$command_started" = 1 ] && [ "$entry_unit" != none ] && [ "${values[reap_on_signal]}" = 1 ] &&
-     [ "${rc:-0}" -gt 128 ] && [ "${rc:-0}" -le 192 ]; then
+     [ "$rc" -gt 128 ] && [ "$rc" -le 192 ] && scope_live "$entry_unit" "$entry_slice"; then
     ext systemctl --user stop "$entry_unit.scope" 2>/dev/null || echo "heavy: warning: cannot stop $entry_unit.scope" >&2
   fi
   if [ "$command_started" = 1 ] && [ "$entry_unit" != none ] && scope_live "$entry_unit" "$entry_slice"; then
