@@ -6,8 +6,8 @@
     githooks/denylist-check tree            scan every tracked file in the working tree
 
 Two sources: githooks/denylist-patterns (regex shapes, tracked in this repo) and the machine
-denylist of literal names and ids, which is never committed: $AW_DENYLIST, else `denylist` next
-to $AW_CONFIG, else ~/.config/aw/denylist. Literals match case-insensitively as substrings.
+list of literal names and ids, which is never committed: $PRIVATE_NAMES, else
+~/.config/private-names. Literals match case-insensitively as substrings.
 Matches print masked, so the hook output does not repeat the literal. Exit 1 blocks.
 """
 import os
@@ -30,11 +30,8 @@ def lines_of(path):
 def load():
     patterns = [re.compile(p) for p in lines_of(HOOK_DIR / "denylist-patterns")]
     allow = tuple(a.upper() for a in lines_of(HOOK_DIR / "denylist-allow"))
-    # Next to the machine config, which AW_CONFIG can move.
-    config = os.environ.get("AW_CONFIG")
-    default = (Path(config).expanduser().parent if config
-               else Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "aw") / "denylist"
-    denylist = Path(os.environ.get("AW_DENYLIST") or default)
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    denylist = Path(os.environ.get("PRIVATE_NAMES") or config / "private-names")
     literals = [lit.lower() for lit in lines_of(denylist)]
     return patterns, allow, literals, denylist
 
