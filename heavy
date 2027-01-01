@@ -609,9 +609,12 @@ caller_alive() {
   if [ -z "$caller_start" ]; then caller_start=${fields[19]}; fi
   [ "$caller_start" = "${fields[19]}" ]
 }
-caller_alive || exit 143
+# A caller outside this PID namespace (a container's first process) or already gone
+# cannot be watched; the run then waits like any other instead of exiting.
+watch_caller=1
+caller_alive || watch_caller=0
 check_caller() {
-  if ! caller_alive; then
+  if [ "$watch_caller" = 1 ] && ! caller_alive; then
     ledger_busy=1
     echo 'heavy: caller exited while waiting; leaving the queue' >&2
     exit 143

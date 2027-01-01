@@ -615,6 +615,15 @@ while True: time.sleep(.1)
         self.assertFalse((self.p / 'forbidden').exists())
         self.assertFalse(any(text.splitlines()[0].split()[3] == str(pid) for _, text in self.entries()))
 
+    def test_runs_when_caller_is_outside_the_pid_namespace(self):
+        # A container's first process has parent pid 0 and no caller to watch.
+        prefix = [os.environ['TEST_UNSHARE'], '-rpf', '--mount-proc']
+        if subprocess.run(prefix + ['true'], capture_output=True).returncode:
+            self.skipTest('user namespaces unavailable')
+        env = dict(self.env, HEAVY_SKIP_SYSTEMD='1')
+        r = subprocess.run(prefix + [str(HEAVY), 'echo', 'ran'], env=env, capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stdout), (0, 'ran\n'), r.stderr)
+
     def test_old_holder_rewrite_does_not_expose_policy_keys(self):
         p = self.start('a', **self.policy(['key=private-db-label']))
         q = self.start('b', heavy=ROOT / 'tests/fixtures/heavy-0.2.1')

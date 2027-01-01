@@ -152,6 +152,8 @@ command leaves background processes behind, as with reservations.
 Waiting wrappers check their caller's process identity, including zombie state
 and process start time. If the caller dies, the waiter leaves within a polling
 interval (about two seconds), including while the ledger mutex is busy.
+A caller that can't be seen at the start, such as one outside a container's PID
+namespace, isn't watched.
 Commands already running keep their normal lifetime.
 
 ## Settings
