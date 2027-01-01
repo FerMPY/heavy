@@ -1332,6 +1332,26 @@ with open(os.environ['HEAVY_NOTE_FILE'],'w') as f:
             time.sleep(1.5)
         self.assertEqual(p.wait(timeout=5), 0)
 
+    def test_feedback_records_locally_without_private_paths(self):
+        listing = self.run_heavy('--feedback')
+        self.assertEqual((listing.returncode, listing.stdout), (0, ''), listing.stderr)
+        for bad in (['--expected', 'a'], ['--actual', 'b'], ['--expected'], ['--expected', 'a', '--expected', 'b'],
+                    ['--other', 'x'], ['--json', '--json'], ['--expected', 'x' * 2001, '--actual', 'b']):
+            with self.subTest(bad=bad[:3]):
+                self.assertEqual(self.run_heavy('--feedback', *bad).returncode, 64)
+        text = '--expected "two"\nlines $(x) ü'
+        saved = self.run_heavy('--feedback', '--expected', text, '--actual', '--args', HEAVY_MAX_RUNS='3')
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        more = self.run_heavy('--feedback', '--expected', 'a', '--actual', 'b', '--workaround', 'c')
+        self.assertEqual(more.returncode, 0, more.stderr)
+        rows = [json.loads(x) for x in self.run_heavy('--feedback', '--json').stdout.splitlines()]
+        self.assertEqual([(r['expected'], r['actual'], r['workaround']) for r in rows], [(text, '--args', None), ('a', 'b', 'c')])
+        self.assertEqual(rows[0]['settings']['max_runs'], '3')
+        self.assertEqual(rows[0]['version'], '0.3.0')
+        self.assertFalse({'state_dir', 'lock', 'runlog', 'slice'} & set(rows[0]['settings']))
+        self.assertNotIn(str(self.p), json.dumps(rows))
+        self.assertIn('workaround: c', self.run_heavy('--feedback').stdout)
+
     def test_status_mutex_timeout(self):
         ledger = self.p / 'lock.runs'
         ledger.mkdir()

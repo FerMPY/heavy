@@ -478,6 +478,24 @@ history has empty `kinds` and `repeats` arrays and null heat fields. Neither rep
 includes command text or policy keys. Clients should check `version` and accept
 additional object fields.
 
+## Feedback
+
+When heavy gets in the way, record it instead of working around it silently:
+
+```sh
+heavy --feedback --expected 'two 2G runs start together' \
+  --actual 'the second waited 20 minutes with 15 GB free' --workaround 'HEAVY_RESERVE_MB=2048'
+```
+
+This appends one JSON line to `heavy-feedback.jsonl` in the state directory, with the
+time, the version and the settings that differ from the defaults. Paths and the slice name are left
+out. Heavy sends nothing anywhere. Describe the behavior, without commands, folders
+or project names, so an entry can be shared. Each text holds up to 2000 characters.
+`heavy --feedback` lists the entries; `--json` prints them as JSON Lines. If a bad setting
+stops the command, run it with that setting removed.
+
+To fix a report: reproduce it in a test, fix it here, release it, then update the copies.
+
 ## Sandboxes and shared machines
 
 Without the systemd user bus, the wrapper reports that it runs uncapped and keeps
@@ -604,6 +622,7 @@ The scope probe is not refreshed during a long admission wait.
    add eight fields and optional notes add `note`. Status and summary offer versioned JSON.
    Only the reports, policy, learned admission and logging need jq.
    A run killed for memory no longer leaves a failed user unit behind.
+   `--feedback` keeps a local list of what went wrong.
    Heavy strips inherited Bash option variables before startup and keeps the
    claim of a surviving uncapped command until that command exits.
 3. **Mixed 0.2.1/0.3 machines share one lock and FIFO tickets.** The first ledger

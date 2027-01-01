@@ -18,8 +18,25 @@ if [ -d /proc/$$/fdinfo ]; then
 fi
 [ "$stderr_closed" = 0 ] || exec 2>/dev/null
 [ $# -gt 0 ] || { echo 'usage: heavy <command...>' >&2; exit 64; }
-report_mode='' json_output=0 summary_days=7
+version=0.3.0 report_mode='' json_output=0 summary_days=7
+declare -A note=()
 case "$1" in
+  --feedback)
+    report_mode=feedback; shift
+    if [ "$*" = --json ]; then json_output=1; shift; fi
+    while [ $# -gt 0 ]; do
+      case "$1" in --expected|--actual|--workaround) key=${1#--} ;; *) key= ;; esac
+      if [[ -z "$key" || -z "${2:-}" || -n "${note[$key]:-}" ]]; then
+        echo 'usage: heavy --feedback [--json] | --feedback --expected TEXT --actual TEXT [--workaround TEXT]' >&2; exit 64
+      fi
+      [ "${#2}" -le 2000 ] || { echo "heavy: --$key is limited to 2000 characters" >&2; exit 64; }
+      note[$key]=$2; shift 2
+    done
+    if [[ ${#note[@]} -gt 0 && ( -z "${note[expected]:-}" || -z "${note[actual]:-}" ) ]]; then
+      echo 'heavy: feedback needs --expected and --actual' >&2; exit 64
+    fi
+    help=0
+    ;;
   --status|--summary)
     report_mode=${1#--}; shift
     days_seen=0
@@ -37,7 +54,7 @@ case "$1" in
     done
     help=0
     ;;
-  --version) echo 'heavy 0.3.0'; exit 0 ;;
+  --version) echo "heavy $version"; exit 0 ;;
   --help|-h) help=1 ;;
   --) shift; [ $# -gt 0 ] || { echo 'usage: heavy <command...>' >&2; exit 64; }; help=0 ;;
   *) help=0 ;;
@@ -74,6 +91,8 @@ usage: heavy <command...>
        heavy --help | -h | --version
        heavy --status [--json]
        heavy --summary [days] [--json]
+       heavy --feedback --expected TEXT --actual TEXT [--workaround TEXT]
+       heavy --feedback [--json]
 
 Settings: non-empty environment, then config key, then default.
 Config: key = value; only ~/ expands in paths. Bare mem_max numbers are bytes.
@@ -338,7 +357,34 @@ run_command() (
   invoke_child "$@"
 )
 if [ -n "$report_mode" ]; then
-  command -v jq >/dev/null || { echo 'heavy: status and summary require jq' >&2; exit 64; }
+  command -v jq >/dev/null || { echo 'heavy: status, summary and feedback require jq' >&2; exit 64; }
+fi
+if [ "$report_mode" = feedback ]; then
+  feedback_file=$state/heavy-feedback.jsonl
+  if [ ${#note[@]} = 0 ]; then
+    [ -e "$feedback_file" ] || exit 0
+    if [ "$json_output" = 1 ]; then ext jq -Rc 'fromjson? | objects' < "$feedback_file"
+    else
+      ext jq -Rr 'fromjson? | objects | "\(.ts)  heavy \(.version)\n  expected: \(.expected)\n  actual: \(.actual)",
+        (.workaround // empty | "  workaround: \(.)")' < "$feedback_file"
+    fi
+    exit
+  fi
+  # Paths, the policy's location and the slice name can identify a project or person.
+  changed=()
+  for key in "${!values[@]}"; do
+    [ "${origins[$key]}" != default ] || continue
+    case "$key" in state_dir|lock|runlog|slice) ;; policy) changed+=(policy set) ;; *) changed+=("$key" "${values[$key]}") ;; esac
+  done
+  entry_json=$(ext jq -cn --arg version "$version" --arg expected "${note[expected]}" --arg actual "${note[actual]}" \
+    --arg workaround "${note[workaround]:-}" '
+      {ts:(now|todateiso8601),version:$version,expected:$expected,actual:$actual,
+       workaround:(if $workaround=="" then null else $workaround end),
+       settings:($ARGS.positional as $s|[range(0;$s|length;2)|{($s[.]):$s[.+1]}]|add // {})}' --args ${changed[@]+"${changed[@]}"}) &&
+    (umask 077; exec 7>>"$feedback_file" && flock -w 10 7 && printf '%s\n' "$entry_json" >&7) ||
+    { echo "heavy: cannot write feedback to $feedback_file" >&2; exit 75; }
+  echo "heavy: feedback saved in $feedback_file; nothing was sent"
+  exit 0
 fi
 # A log may be a pipe or stderr. Only regular files are readable history.
 history_file=/dev/null
