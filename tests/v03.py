@@ -29,6 +29,10 @@ for part in sl[:-6].split('-'):
 cg=base/(unit+'.scope'); cg.mkdir(parents=True)
 (cg/'cgroup.events').write_text('populated 1\n')
 (cg/'memory.stat').write_text('anon '+os.environ.get('TEST_ANON_BYTES','0')+'\n')
+if sl!='app.slice':
+    anon=sum(int(stat.read_text().split()[1]) for stat in base.glob('*.scope/memory.stat')
+             if stat.is_file() and (stat.parent/'cgroup.events').read_text().strip()=='populated 1')
+    (base/'memory.stat').write_text('anon '+str(anon)+'\n')
 (cg/'memory.peak').write_text('5242880\n')
 with open(os.environ['SYSTEMD_CALLS'],'a') as f: f.write(' '.join(a)+'\n')
 rc=subprocess.call(cmd)
@@ -1130,6 +1134,7 @@ with open(os.environ['HEAVY_NOTE_FILE'],'w') as f:
         opts = self.learned(HEAVY_MEM_MAX='64M', HEAVY_RUN_RESERVE_MB='64')
         p = self.start('a', **opts)
         stat = next((self.user / 'heavy.slice').glob('*.scope/memory.stat'))
+        (stat.parent.parent / 'memory.stat').write_text('anon 67108864\n')
         stat.unlink()
         os.mkfifo(stat)
 
@@ -1533,6 +1538,52 @@ printf 'key=db\0'""",
                 self.assertEqual(r.returncode, 0, r.stderr)
                 for output in (r.stdout, (self.p / 'policy.env').read_text()):
                     self.assertNotRegex(output, r'(?m)^(SHELLOPTS|BASHOPTS)=')
+
+    def test_transfer_between_learned_peers(self):
+        import threading
+
+        opts = self.learned(HEAVY_MEM_MAX='64M', HEAVY_RUN_RESERVE_MB='64')
+        p = self.start('a', **opts, TEST_ANON_BYTES='67108864')
+        q = self.start('b', **opts)
+        sl = self.user / 'heavy.slice'
+        (sl / 'memory.stat').write_text('anon 67108864\n')
+
+        def stat(proc):
+            unit = self.entry(proc).read_text().splitlines()[0].split()[8]
+            return sl / (unit + '.scope') / 'memory.stat'
+
+        a, b = stat(p), stat(q)
+        self.memory(104)
+
+        def try_start():
+            return self.run_heavy('true', **opts, HEAVY_WAIT_MAX_S='0')
+
+        self.assertEqual(try_start().returncode, 75)
+        # Opening B's FIFO tells the writer that A has already been sampled.
+        b.unlink()
+        os.mkfifo(b)
+
+        def transfer():
+            with b.open('w') as out:
+                a.write_text('anon 0\n')
+                out.write('anon 67108864\n')
+
+        writer = threading.Thread(target=transfer, daemon=True)
+        writer.start()
+        r = try_start()
+        writer.join(timeout=2)
+        self.assertFalse(writer.is_alive())
+        b.unlink()
+        b.write_text('anon 67108864\n')
+        with self.subTest(snapshot='transfer'):
+            self.assertEqual(r.returncode, 75, r.stderr)
+        self.memory(168)
+        self.assertEqual(try_start().returncode, 0)
+        (sl / 'memory.stat').unlink()
+        with self.subTest(snapshot='aggregate unavailable'):
+            self.assertEqual(try_start().returncode, 75)
+        self.release('a', p)
+        self.release('b', q)
 
 
 if __name__ == '__main__':
