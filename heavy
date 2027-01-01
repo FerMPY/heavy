@@ -468,15 +468,15 @@ pass_since=0 wait_reason=none passed=false
 declare -A orphaned=()
 # Parsed fields are kept separate from this arrival's admission result.
 parse_entry() {
-  local magic version extra line key_list field
-  {
-    IFS=' ' read -r magic version e_ticket e_pid e_state e_mode e_cap e_limit e_unit extra || return 1
-    IFS= read -r line || true
-    if [[ "$line" == 'heavy-meta '* ]]; then
-      IFS= read -r e_info && [[ "$e_info" == 'heavy-info '* ]] || return 1
-      e_info=${e_info#heavy-info }
-    else e_info='{}'; fi
-  } 2>/dev/null < "$1" || return 1
+  local magic version extra line
+  local -a parts=()
+  mapfile -t -n 3 parts 2>/dev/null < "$1" || return 1
+  IFS=' ' read -r magic version e_ticket e_pid e_state e_mode e_cap e_limit e_unit extra <<< "${parts[0]:-}"
+  line=${parts[1]:-} e_info='{}'
+  if [[ "$line" == 'heavy-meta '* ]]; then
+    [[ "${parts[2]:-}" == 'heavy-info '* ]] || return 1
+    e_info=${parts[2]#heavy-info }
+  fi
   [[ "$magic" = heavy-run && "$version" = 1 && -z "$extra" ]] || return 1
   [[ "$e_ticket" =~ ^[123456789][0123456789]{0,17}$ && "$e_pid" =~ ^[123456789][0123456789]*$ ]] || return 1
   [[ "$e_state" = waiting || "$e_state" = running ]] || return 1
@@ -484,6 +484,14 @@ parse_entry() {
   [[ "$e_cap" =~ ^(0|[123456789][0123456789]{0,17})$ && "$e_limit" =~ ^(0|[123456789][0123456789]{0,9})$ ]] || return 1
   [[ "$e_unit" = none || "$e_unit" =~ ^heavy-[123456789][0123456789]*-[0123456789]+$ ]] || return 1
   [[ "$e_state" != waiting || "$e_cap" = 0 ]] || return 1
+  if [[ "${2:-}" = poll && "$e_state" = waiting ]]; then
+    if (( e_ticket < ticket )); then insert_ticket "$e_mode $e_limit $line"; fi
+    return 0
+  fi
+  parse_request "$line"
+}
+parse_request() {
+  local line=$1 magic version key_list field
   e_keys=()
   if [[ "$line" != 'heavy-meta '* ]]; then
     # A 0.2.1 waiter has no request details. It must keep its place in line.
@@ -546,7 +554,7 @@ insert_ticket() {
   tickets[i]=$e_ticket
 }
 sweep() {
-  local path fd live
+  local path fd live valid
   orphaned=()
   shopt -s nullglob
   for path in "$LEDGER"/*.run; do
@@ -555,11 +563,16 @@ sweep() {
     live=1
     flock -n "$fd" && live=0
     exec {fd}>&-
-    if [ "$live" = 0 ]; then
-      if parse_entry "$path" && [ "$e_state" = running ] && [ "$e_unit" != none ] && scope_live "$e_unit" "$e_slice"; then
-        # Derive orphan status without changing the admitted entry's bytes.
+    if [[ "$live" = 1 && -z "${1:-}" ]]; then continue; fi
+    valid=1; parse_entry "$path" "${1:-}" || valid=0
+    if (( !live )); then
+      if (( valid )) && [[ "$e_state" = running && "$e_unit" != none ]] && scope_live "$e_unit" "$e_slice"; then
         orphaned[$path]=$e_unit
-      else ext rm -f -- "$path"; fi
+      else ext rm -f -- "$path"; continue; fi
+    fi
+    if [[ "${1:-}" = poll ]]; then
+      if (( !valid )); then n=$((n + 1)); exclusive=1
+      elif [[ "$e_state" = running ]]; then count_peer; fi
     fi
   done
 }
@@ -571,7 +584,7 @@ rewrite_holder() {
   if [ "$failed" = 0 ]; then
     # Sort with Bash arrays so whitespace and newlines in lock paths stay literal.
     for path in "$LEDGER"/*.run; do
-      if parse_entry "$path" && [ "$e_state" = running ]; then
+      if read -r _ _ e_ticket _ e_state _ < "$path" && [[ "$e_state" = running && "$e_ticket" =~ ^[1-9][0-9]{0,17}$ ]]; then
         insert_ticket "$path"
       fi
     done
@@ -866,7 +879,7 @@ evaluate_candidate() {
     else
       for key in ${e_keys[@]+"${e_keys[@]}"}; do
         if [ -n "${running_keys[$key]:-}" ]; then
-          candidate_reason=key; candidate_message='waiting for an exclusive key'; break
+          candidate_reason=key; candidate_message="waiting for an exclusive key held by ${running_keys[$key]}"; break
         fi
       done
     fi
@@ -874,45 +887,39 @@ evaluate_candidate() {
 }
 # A single rule for this ticket and every earlier potential passer.
 can_pass() {
-  [[ "$head_reason" == memory || "$head_reason" == solo_memory ]] &&
-    [[ -z "$candidate_reason" ]] && (( !earlier_passer && e_passmax > 0 &&
-      e_reserve <= e_passmax && head_since > 0 && now < head_since + e_passwait ))
+  [[ -z "$candidate_reason" ]] && (( !earlier_passer && e_reserve <= e_passmax &&
+    e_reserve <= head_max && now < deadline ))
+}
+count_peer() {
+  n=$((n + 1)); [ "$e_mode" != exclusive ] || exclusive=1
+  for key in ${e_keys[@]+"${e_keys[@]}"}; do running_keys[$key]="pid $e_pid"; done
+  if [ -n "${orphaned[$path]:-}" ]; then
+    for key in ${e_keys[@]+"${e_keys[@]}"}; do running_keys[$key]=$e_unit.scope; done
+    orphan_units+="${orphan_units:+, }$e_unit.scope"
+    [ "$e_mode" != exclusive ] || orphan_exclusive+="${orphan_exclusive:+, }$e_unit.scope"
+  fi
+  if [ "$e_limit" != 0 ] && { [ "$count_limit" = 0 ] || [ "$e_limit" -lt "$count_limit" ]; }; then count_limit=$e_limit; fi
+  if [ "$e_unit" != none ]; then
+    debit=$e_cap
+    if [ "$e_admission" = learned ]; then
+      anon=$(ext awk '$1=="anon" && $2 ~ /^[0123456789]+$/ {printf "%.0f", int($2/1048576); found=1; exit} END {if (!found) print 0}' "$(slice_path "$e_slice")/$e_unit.scope/memory.stat" 2>/dev/null) || anon=0
+      active_slice=$e_slice
+      used=$((used + (e_reserve > anon ? e_reserve : anon)))
+      debit=$((e_reserve > anon ? e_reserve - anon : 0))
+    fi
+    held=$((held + debit)); reservers=$((reservers + 1))
+  fi
 }
 declare -A running_keys=()
 last_reason='' next_message=0
 while :; do
   take_mutex
-  sweep
   avail_start=$(ext avail_mb) || { echo "heavy: invalid MemAvailable in $meminfo (HEAVY_MEMINFO)" >&2; exit 64; }
   active_slice= budget= used=0
   n=0 held=0 reservers=0 older=0 exclusive=0 count_limit=0
   orphan_units='' orphan_exclusive=
   running_keys=() ordered=() tickets=()
-  for path in "$LEDGER"/*.run; do
-    [ "$path" != "$entry" ] || continue
-    if ! parse_entry "$path"; then n=$((n + 1)); exclusive=1; continue; fi
-    if [ "$e_state" = waiting ]; then
-      if [ "$e_ticket" -lt "$ticket" ]; then insert_ticket "$path"; fi
-    elif [ "$e_state" = running ]; then
-      n=$((n + 1)); [ "$e_mode" != exclusive ] || exclusive=1
-      for key in ${e_keys[@]+"${e_keys[@]}"}; do running_keys[$key]=1; done
-      if [ -n "${orphaned[$path]:-}" ]; then
-        orphan_units+="${orphan_units:+, }$e_unit.scope"
-        [ "$e_mode" != exclusive ] || orphan_exclusive+="${orphan_exclusive:+, }$e_unit.scope"
-      fi
-      if [ "$e_limit" != 0 ] && { [ "$count_limit" = 0 ] || [ "$e_limit" -lt "$count_limit" ]; }; then count_limit=$e_limit; fi
-      if [ "$e_unit" != none ]; then
-        debit=$e_cap
-        if [ "$e_admission" = learned ]; then
-          anon=$(ext awk '$1=="anon" && $2 ~ /^[0123456789]+$/ {printf "%.0f", int($2/1048576); found=1; exit} END {if (!found) print 0}' "$(slice_path "$e_slice")/$e_unit.scope/memory.stat" 2>/dev/null) || anon=0
-          active_slice=$e_slice
-          used=$((used + (e_reserve > anon ? e_reserve : anon)))
-          debit=$((e_reserve > anon ? e_reserve - anon : 0))
-        fi
-        held=$((held + debit)); reservers=$((reservers + 1))
-      fi
-    fi
-  done
+  sweep poll
   if [ -n "$active_slice" ]; then
     after=$(ext avail_mb) || { echo "heavy: invalid MemAvailable in $meminfo (HEAVY_MEMINFO)" >&2; exit 64; }
     (( after >= avail_start )) || avail_start=$after
@@ -927,18 +934,17 @@ while :; do
   [[ "$load_start" =~ ^[0123456789]+(\.[0123456789]+)?$ ]] || load_start=0
   effective=$((avail_start - held))
   now=$(ext date +%s)
-  head_reason='' head_since=0 earlier_passer=0
-  for path in ${ordered[@]+"${ordered[@]}"}; do
-    parse_entry "$path" || continue
+  older=${#ordered[@]} deadline=0 earlier_passer=0 head_max=0
+  for request in ${ordered[@]+"${ordered[@]}"}; do
+    read -r e_mode e_limit line <<< "$request"; e_cap=0
+    parse_request "$line" || { deadline=0; break; }
     evaluate_candidate
-    # A waiter blocked solely by a key lends no queue priority to that key.
-    [ "$candidate_reason" != key ] || continue
-    older=$((older + 1))
-    if [ "$older" = 1 ]; then
-      head_reason=$candidate_reason head_since=$e_since
-    elif can_pass; then
-      earlier_passer=1
-    fi
+    if [[ "$candidate_reason" = key ]]; then older=$((older - 1)); continue; fi
+    if (( !deadline )); then
+      [[ "$candidate_reason" = memory || "$candidate_reason" = solo_memory ]] || break
+      (( e_since && e_passmax && values[pass_max_mb] && now < e_since + e_passwait )) || break
+      head_max=$e_passmax deadline=$((e_since + e_passwait))
+    elif can_pass; then earlier_passer=1; break; fi
   done
   parse_entry "$entry" || { echo 'heavy: own run entry is corrupt' >&2; exit 75; }
   evaluate_candidate
