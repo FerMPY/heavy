@@ -117,11 +117,12 @@ A failed slice limit falls back to full admission. Keys never overlap; key-only
 waiters do not block the queue. Small fitting runs may pass a memory-blocked head
 for pass_wait_s after its first memory shortage, unless the head now fits.
 
-Policy: absolute executable, called once in cwd with command arguments, no locks.
+Policy: absolute executable, called once in cwd, no locks, stdin /dev/null, 10 s.
 Output NUL-terminated kind=, repo=, reserve_mb=, mem_max=, key= (repeatable),
 alone=1, arg= (repeatable, replaces the command). Exit 65 refuses; other failures
 or invalid records exit 64. Stderr is always forwarded. Nested calls receive
-  HEAVY_NESTED=1 and apply only argument replacements and refusal.
+HEAVY_NESTED=1. They honor arg= and refusal, warn on alone=1, and refuse
+keys the outer run does not hold.
 Use positive whole MB for reserve_mb, an IEC size for mem_max, and nonempty
 labels for repo, kind and keys. The last scalar wins. See examples/policy.sh.
 
@@ -294,8 +295,21 @@ avail_mb() {
 avail_mb >/dev/null || { echo "heavy: invalid MemAvailable in $meminfo (HEAVY_MEMINFO)" >&2; exit 64; }
 # All helpers and commands drop coordination descriptors, including sampler children.
 ext() { "$@" 7>&- 8>&- 9>&-; }
+# Bash keeps the export flag on assignments to inherited names. Shadow them
+# only for child execution, including names used internally for arrays.
+inherited=()
+while IFS= read -r -d '' pair; do
+  case "${pair%%=*}" in
+    HEAVY_RUN|HEAVY_NOTE_FILE|HEAVY_NESTED|[0-9]*|*[!a-zA-Z0-9_]*|'') continue ;;
+  esac
+  inherited+=("$pair")
+done < /proc/$$/environ
+child() {
+  local -x "${inherited[@]}" 2>/dev/null || :
+  "$@"
+}
 run_command() {
-  if [ "$stderr_closed" = 1 ]; then ext "$@" 2>&-; else ext "$@"; fi
+  if [ "$stderr_closed" = 1 ]; then ext child "$@" 2>&-; else ext child "$@"; fi
 }
 if [ -n "$report_mode" ]; then
   command -v jq >/dev/null || { echo 'heavy: status and summary require jq' >&2; exit 64; }
@@ -354,22 +368,41 @@ else repo=${PWD##*/}; fi
 admission=${values[admission]}
 
 command_args=("$@")
-key_list='' policy_reserve='' policy_alone=0 policy_file=''
+key_list='' policy_reserve='' policy_alone=0 policy_pid=''
 policy_error() { echo "heavy: invalid policy output: $*" >&2; exit 64; }
 run_policy() {
   [ -n "${values[policy]}" ] || return 0
   command -v jq >/dev/null || { echo 'heavy: policy requires jq' >&2; exit 64; }
-  local nested=$1 status record value bytes encoded
-  local -a args=()
-  policy_file=$(ext mktemp "$state/heavy-policy.XXXXXX") || exit 64
-  if HEAVY_NESTED=$nested run_command "${values[policy]}" ${command_args[@]+"${command_args[@]}"} > "$policy_file"; then status=0; else status=$?; fi
+  local nested=$1 status record value bytes encoded output
+  local -a args=() records=()
+  # Both streams must reach EOF within the timeout, even for late writers.
+  exec {output}< <(
+    exec 7>&- 8>&- 9>&-
+    set -- "${values[policy]}" "${command_args[@]}"
+    export HEAVY_NESTED=$nested
+    child exec timeout -k 1 10 bash -o pipefail -c '
+      {
+        "$@" 2>&1 >&3 3>&- | {
+          IFS= read -r -N 1 first || exit 1
+          printf "%s" "$first"; cat
+        } >&2
+        result=("${PIPESTATUS[@]}")
+        if (( result[0] == 65 && result[1] )); then echo "heavy: policy refused this command" >&2; fi
+        exit "${result[0]}"
+      } 3>&1 | cat
+    ' heavy-policy "$@" </dev/null
+  )
+  policy_pid=$!
+  while IFS= read -r -d '' record; do records+=("$record"); done <&"$output"
+  exec {output}<&-
+  status=0; wait "$policy_pid" || status=$?; policy_pid=
   case "$status" in
-    0) ;;
+    0) [ -z "$record" ] || policy_error 'records must end with NUL' ;;
     65) exit 65 ;;
+    124|137) echo 'heavy: policy exceeded 10 seconds' >&2; exit 64 ;;
     *) echo "heavy: policy exited $status" >&2; exit 64 ;;
   esac
-  record=
-  while IFS= read -r -d '' record; do
+  for record in ${records[@]+"${records[@]}"}; do
     [[ "$record" == *=* ]] || policy_error 'expected name=value'
     value=${record#*=}
     case "${record%%=*}" in
@@ -392,22 +425,22 @@ run_policy() {
         ;;
       key)
         [ -n "$value" ] || policy_error 'empty key'
-        if [ "$nested" = 0 ]; then
-          # Old wrappers copy all metadata to the holder, so keep raw keys out.
-          encoded=$(ext sha256sum <<< "$value") || policy_error 'cannot encode key'
-          key_list+=" ${encoded%% *}"
+        encoded=$(ext sha256sum <<< "$value") || policy_error 'cannot encode key'
+        encoded=${encoded%% *}
+        if [ "$nested" = 0 ]; then key_list+=" $encoded"
+        elif [[ " ${e_keys[*]} " != *" $encoded "* ]]; then
+          echo 'heavy: nested key is not held; start this command outside the outer run' >&2
+          exit 65
         fi
         ;;
       alone)
         [ "$value" = 1 ] || policy_error 'alone must be 1'
-        [ "$nested" = 1 ] || policy_alone=1
+        if [ "$nested" = 0 ]; then policy_alone=1
+        else echo 'heavy: warning: nested alone=1 cannot change the outer run' >&2; fi
         ;;
       *) policy_error 'unknown record' ;;
     esac
-    record=
-  done < "$policy_file"
-  [ -z "$record" ] || policy_error 'records must end with NUL'
-  ext rm -f -- "$policy_file"; policy_file=
+  done
   if [ "${#args[@]}" -gt 0 ]; then
     [ -n "${args[0]}" ] || policy_error 'empty command'
     command_args=(${args[@]+"${args[@]}"})
@@ -589,7 +622,7 @@ cleanup() {
   [ "$mutex_open" = 0 ] || finish_entry
   [ -z "$sampler" ] || kill "$sampler" 2>/dev/null
   [ -z "$peak_file" ] || ext rm -f -- "$peak_file" "$peak_file.tmp" "$peak_file.metrics" "$peak_file.metrics.tmp" "$peak_file.note"
-  [ -z "$policy_file" ] || ext rm -f -- "$policy_file"
+  if [ -n "$policy_pid" ]; then kill "$policy_pid" 2>/dev/null; wait "$policy_pid"; fi
   return 0
 }
 trap cleanup EXIT

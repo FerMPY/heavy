@@ -4,7 +4,9 @@ set -euo pipefail
 if [ $# = 0 ]; then echo 'a command is required' >&2; exit 65; fi
 case "${1##*/}" in
   db-migrate)
-    printf '%s\0' 'kind=install' 'key=local-migration-database' 'mem_max=2G' 'alone=1'
+    # Nested calls must already hold this key. Request isolation only at the top level.
+    printf '%s\0' 'kind=install' 'key=local-migration-database' 'mem_max=2G'
+    if [ "${HEAVY_NESTED:-0}" = 0 ]; then printf '%s\0' alone=1; fi
     ;;
   project-test)
     printf '%s\0' 'kind=test' 'arg=npm' 'arg=test'
