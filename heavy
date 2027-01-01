@@ -566,7 +566,11 @@ sweep() {
   shopt -s nullglob
   for path in "$LEDGER"/*.run; do
     [ "$path" != "$entry" ] || continue
-    { exec {fd}<"$path"; } 2>/dev/null || continue
+    if ! { exec {fd}<"$path"; } 2>/dev/null; then
+      # Only a confirmed disappearance is safe to ignore during admission.
+      if [[ "${1:-}" = poll && ( -e "$path" || -L "$path" ) ]]; then n=$((n + 1)); exclusive=1; fi
+      continue
+    fi
     live=1
     flock -n "$fd" && live=0
     exec {fd}>&-

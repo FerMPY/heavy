@@ -1496,6 +1496,21 @@ exec "{shutil.which('git')}" "$@"''',
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.logs()[-1]['held_mb_at_start'], 50)
 
+    def test_unreadable_live_entry(self):
+        opts = self.policy(['key=db'])
+        p = self.start('owner', HEAVY_MAX_RUNS='1', **opts)
+        entry = self.entry(p)
+        entry.chmod(0o200)
+        try:
+            if os.access(entry, os.R_OK):
+                self.skipTest('can read write-only files')
+            r = self.run_heavy('true', HEAVY_WAIT_MAX_S='0', **opts)
+            self.assertEqual(r.returncode, 75, r.stderr)
+            self.assertTrue(entry.exists())
+        finally:
+            entry.chmod(0o600)
+        self.release('owner', p)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
