@@ -39,7 +39,19 @@ sys.exit(rc if rc>=0 else 128-rc)
 SYSTEMCTL = r'''#!/usr/bin/env python3
 import os, sys
 with open(os.environ['SYSTEMCTL_CALLS'],'a') as f: f.write(' '.join(sys.argv[1:])+'\n')
-sys.exit(int(os.environ.get('TEST_SLICE_FAIL','0')))
+if os.environ.get('TEST_SLICE_FAIL'): sys.exit(1)
+if 'set-property' in sys.argv:
+    import pathlib
+    base=pathlib.Path(os.environ['TEST_USER_CG'])
+    mode=os.environ.get('TEST_BAD_SLICE')
+    prefix=[]
+    for part in sys.argv[-2][:-6].split('-'):
+        prefix.append(part); base=base/('-'.join(prefix)+'.slice')
+        base.mkdir(exist_ok=True)
+        (base/'memory.max').write_text(('33554432' if mode=='ancestor' else 'max')+'\n')
+        (base/'cgroup.controllers').write_text(('cpu' if mode=='disabled' else 'cpu memory')+'\n')
+    if mode!='max':
+        (base/'memory.max').write_text(str(int(sys.argv[-1].split('=')[1][:-1])*1048576)+'\n')
 '''
 COMMAND = r'''import os, pathlib, sys, time
 p=pathlib.Path(sys.argv[1]); p.with_suffix('.start').touch()
@@ -259,7 +271,7 @@ class Scheduler(unittest.TestCase):
         self.assertEqual(self.run_heavy('true', **opts).returncode, 75)
         self.memory(91)
         p = self.start('a', **opts)
-        self.assertIn('MemoryMax=300M', (self.p / 'systemd.calls').read_text())
+        self.assertIn('MemoryMax=71M', (self.p / 'systemd.calls').read_text())
         # The same minimum applies only when alone. Here exactly 40 MB remains.
         b = opts | {'HEAVY_RUN_RESERVE_MB': '21'}
         result = self.run_heavy('true', **b)
@@ -290,6 +302,7 @@ class Scheduler(unittest.TestCase):
         p = self.start('a', **self.learned(HEAVY_RUN_RESERVE_MB='1'), TEST_SLICE_FAIL='1')
         self.assertIn('falling back to full', (self.p / 'a.err').read_text())
         self.assertEqual(self.reserve(p), 100)
+        self.assertNotIn('--slice=', (self.p / 'systemd.calls').read_text())
         q = self.launch('b')
         self.waiting('b', q, 'waiting for memory')
         self.release('a', p)
@@ -452,9 +465,29 @@ sys.exit(int(os.environ.get('POLICY_RC','0')))
 
     def blocked_head(self, **extra):
         p = self.start('owner', **extra)
-        q = self.launch('head', HEAVY_MEM_MAX='300M')
+        q = self.launch('head', HEAVY_MEM_MAX='300M', **self.pass_options(limit=60))
         self.waiting('head', q, 'waiting for memory')
         return p, q
+
+    def test_head_size_controls_passing(self):
+        self.start('a')
+        q = self.launch('head', HEAVY_MEM_MAX='300M', **self.pass_options(limit=10))
+        self.waiting('head', q, 'waiting for memory')
+        r = self.run_heavy('true', HEAVY_WAIT_MAX_S='0', HEAVY_MEM_MAX='20M', **self.pass_options())
+        self.assertEqual(r.returncode, 75, r.stderr)
+
+    def test_dead_head_cannot_lend_its_window(self):
+        p, q = self.blocked_head()
+        nxt = self.launch('next', HEAVY_MEM_MAX='300M', **self.pass_options())
+        self.waiting('next', nxt, 'waiting in line')
+        nxt.send_signal(signal.SIGSTOP)
+        q.kill()
+        q.wait()
+        try:
+            r = self.run_heavy('true', HEAVY_WAIT_MAX_S='0', HEAVY_MEM_MAX='20M', **self.pass_options())
+            self.assertEqual(r.returncode, 75, r.stderr)
+        finally:
+            nxt.send_signal(signal.SIGCONT)
 
     def test_passing_allowed_and_oversize_fifo(self):
         p, q = self.blocked_head()
@@ -472,16 +505,12 @@ sys.exit(int(os.environ.get('POLICY_RC','0')))
         self.release('medium', medium)
 
     def test_passing_deadline_expires_from_head_first_memory_wait(self):
-        p, q = self.blocked_head()
-        # Both a disabled window and a positive expired window block passers.
-        r = self.launch('small', HEAVY_MEM_MAX='30M', **self.pass_options(wait=0))
+        p = self.start('owner')
+        q = self.launch('head', HEAVY_MEM_MAX='300M', **self.pass_options(wait=1))
+        self.waiting('head', q, 'waiting for memory')
+        time.sleep(1.2)
+        r = self.launch('small', HEAVY_MEM_MAX='30M', **self.pass_options(wait=300))
         self.waiting('small', r, 'waiting in line')
-        time.sleep(2.1)  # Let a full poll elapse after the head reported its shortage.
-        result = self.run_heavy(
-            'true', HEAVY_MEM_MAX='30M', HEAVY_WAIT_MAX_S='0', **self.pass_options(wait=2)
-        )
-        self.assertEqual(result.returncode, 75, result.stderr)
-        self.assertIn('waiting in line', result.stderr)
         self.release('owner', p)
         self.await_(lambda: self.started('head'))
         self.assertFalse(self.started('small'))
@@ -520,9 +549,20 @@ sys.exit(int(os.environ.get('POLICY_RC','0')))
 
     def race_passers(self, cap):
         names = [f's{i}' for i in range(5)]
-        contenders = [
-            self.launch(name, HEAVY_MEM_MAX=f'{cap}M', **self.pass_options(limit=cap)) for name in names
+        first = self.launch(names[0], HEAVY_MEM_MAX=f'{cap}M', **self.pass_options(limit=cap))
+        self.waiting(names[0], first, 'waiting in line')
+        first.send_signal(signal.SIGSTOP)
+        self.memory(190 if cap == 60 else 240)
+        contenders = [first] + [
+            self.launch(name, HEAVY_MEM_MAX=f'{cap}M', **self.pass_options(limit=cap))
+            for name in names[1:]
         ]
+        try:
+            for name, proc in zip(names[1:], contenders[1:]):
+                self.waiting(name, proc, 'waiting in line')
+        finally:
+            first.send_signal(signal.SIGCONT)
+        self.await_(lambda: self.started(names[0]))
         # Every contender must either start or report waiting. Crashes cannot count.
         self.await_(
             lambda: all(
@@ -535,13 +575,17 @@ sys.exit(int(os.environ.get('POLICY_RC','0')))
         status = json.loads(self.run_heavy('--status', '--json').stdout)
         running = {row['pid'] for row in status['running']}
         self.assertEqual(sum(proc.pid in running for proc in contenders), 1)
+        time.sleep(2.5)
+        self.assertEqual([n for n in names if self.started(n)], [names[0]])
+        self.assertTrue(all(proc.poll() is None for proc in contenders))
 
     def test_passers_racing_one_slot(self):
+        self.memory(125)
         self.blocked_head(HEAVY_MAX_RUNS='2')
         self.race_passers(30)
 
     def test_passers_racing_same_memory(self):
-        self.memory(190)
+        self.memory(125)
         self.blocked_head()
         self.race_passers(60)
 
@@ -574,6 +618,7 @@ sys.exit(int(os.environ.get('POLICY_RC','0')))
         self.release('other', p)
 
     def test_waiter_leaves_when_caller_killed_even_with_busy_mutex(self):
+        self.env['HEAVY_WATCH_CALLER'] = '1'
         p = self.start('owner', HEAVY_MAX_RUNS='1')
         parent_code = '''import os, pathlib, subprocess, sys, time
 child=subprocess.Popen([sys.argv[1],'touch',sys.argv[2]])
@@ -620,7 +665,7 @@ while True: time.sleep(.1)
         prefix = [os.environ['TEST_UNSHARE'], '-rpf', '--mount-proc']
         if subprocess.run(prefix + ['true'], capture_output=True).returncode:
             self.skipTest('user namespaces unavailable')
-        env = dict(self.env, HEAVY_SKIP_SYSTEMD='1')
+        env = dict(self.env, HEAVY_SKIP_SYSTEMD='1', HEAVY_WATCH_CALLER='1')
         r = subprocess.run(prefix + [str(HEAVY), 'echo', 'ran'], env=env, capture_output=True, text=True)
         self.assertEqual((r.returncode, r.stdout), (0, 'ran\n'), r.stderr)
 
@@ -697,14 +742,15 @@ while True: time.sleep(.1)
         throttle = self.p / 'sys/devices/system/cpu/cpu0/thermal_throttle'
         throttle.mkdir(parents=True)
         (throttle / 'core_throttle_total_time_ms').write_text('100\n')
-        p = self.start('a', HEAVY_SYSFS_ROOT=str(self.p / 'sys'))
+        p = self.start('a', HEAVY_LOG_HEAT='1', HEAVY_SYSFS_ROOT=str(self.p / 'sys'))
         self.memory(120)
         (thermal / 'temp').write_text('55500\n')
         (throttle / 'core_throttle_total_time_ms').write_text('125\n')
         self.await_(
             lambda: any(
                 x.read_text().startswith('120 55500 25') for x in (self.p / 'state').glob('*.metrics')
-            )
+            ),
+            timeout=13,
         )
         self.memory(230)
         (thermal / 'temp').write_text('35000\n')
@@ -734,8 +780,8 @@ while True: time.sleep(.1)
             self.assertEqual(r.returncode, 23, r.stderr)
             self.assertNotIn('note', self.logs()[-1])
 
-    def test_note_pipe_does_not_block_and_large_object_survives(self):
-        r = self.run_heavy('bash', '-c', 'mkfifo "$HEAVY_NOTE_FILE"; exit 23')
+    def test_note_pipe_and_oversized_note_are_ignored(self):
+        r = self.run_heavy('bash', '-c', 'rm -f "$HEAVY_NOTE_FILE"; mkfifo "$HEAVY_NOTE_FILE"; exit 23')
         self.assertEqual(r.returncode, 23, r.stderr)
         self.assertNotIn('note', self.logs()[-1])
         r = self.run_heavy(
@@ -747,7 +793,8 @@ with open(os.environ['HEAVY_NOTE_FILE'],'w') as f:
 """,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(len(self.logs()[-1]['note']['large']), 150000)
+        self.assertNotIn('note', self.logs()[-1])
+        self.assertIn('16 KB', r.stderr)
 
     def test_tree_fingerprint_and_common_repo_for_worktrees(self):
         repo = self.p / 'project'
@@ -764,7 +811,7 @@ with open(os.environ['HEAVY_NOTE_FILE'],'w') as f:
         git('commit', '-qm', 'initial')
 
         def run(cwd=repo):
-            r = self.run_heavy('true', _cwd=cwd)
+            r = self.run_heavy('true', _cwd=cwd, HEAVY_LOG_TREE='1')
             self.assertEqual(r.returncode, 0, r.stderr)
             return self.logs()[-1]
 
@@ -817,6 +864,9 @@ with open(os.environ['HEAVY_NOTE_FILE'],'w') as f:
             (row['kind'], row['repo'], row['reserve_mb'], row['effective_cap_mb']),
             ('custom', 'shared', 80, 90),
         )
+        broken = self.run_heavy('bash', '-c', 'exit 23', HEAVY_RUNLOG=str(self.p))
+        self.assertEqual(broken.returncode, 23)
+        self.assertIn('could not write run log', broken.stderr)
         # Remove the sensor input only after the command has started.
         r = self.run_heavy('bash', '-c', 'printf "broken\\n" > "$HEAVY_MEMINFO"; exit 23')
         self.assertEqual(r.returncode, 23, r.stderr)
@@ -910,7 +960,16 @@ with open(os.environ['HEAVY_NOTE_FILE'],'w') as f:
         self.assertEqual(data['heat'], {'max_temp_c': 80, 'throttled_ms': 10})
         self.assertEqual(
             data['repeats'],
-            [{'repo': 'one', 'kind': 'build', 'tree': 'abc123', 'successful_runs': 4, 'repeats': 3}],
+            [
+                {
+                    'repo': 'one',
+                    'kind': 'build',
+                    'tree': 'abc123',
+                    'prog': None,
+                    'successful_runs': 4,
+                    'repeats': 3,
+                }
+            ],
         )
         text = self.run_heavy('--summary', '7')
         self.assertEqual(text.returncode, 0, text.stderr)
@@ -935,6 +994,9 @@ with open(os.environ['HEAVY_NOTE_FILE'],'w') as f:
             ('swap_max', '1m'),
             ('max_load', 'abc'),
             ('reap_on_signal', 'yes'),
+            ('log_tree', 'yes'),
+            ('log_heat', 'yes'),
+            ('watch_caller', 'yes'),
         ]:
             name = 'HEAVY_' + key.upper()
             r = self.run_heavy('true', **{name: bad})
@@ -966,12 +1028,404 @@ with open(os.environ['HEAVY_NOTE_FILE'],'w') as f:
             'SWAP_MAX',
             'MAX_LOAD',
             'REAP_ON_SIGNAL',
+            'LOG_TREE',
+            'LOG_HEAT',
+            'WATCH_CALLER',
             'RUN_RESERVE_MB',
             'NOTE_FILE',
         ]:
             self.assertIn('HEAVY_' + name, r.stdout)
         self.assertIn('--status', r.stdout)
         self.assertIn('--summary', r.stdout)
+
+    def test_signals_preserve_running_claims(self):
+        for sig in ('HUP', 'QUIT', 'PIPE', 'USR1', 'USR2', 'TERM', 'INT'):
+            with self.subTest(sig=sig):
+                p = self.start(sig, **self.policy(['key=db']))
+                entry = self.entry(p)
+                p.send_signal(getattr(signal, 'SIG' + sig))
+                time.sleep(0.15)
+                self.assertTrue(entry.exists())
+                r = self.run_heavy('true', HEAVY_WAIT_MAX_S='0', **self.policy(['key=db']))
+                self.assertEqual(r.returncode, 75, r.stderr)
+                (self.p / (sig + '.release')).touch()
+                p.wait(timeout=4)
+
+    def test_wrapper_signal_does_not_reap(self):
+        p = self.start('a', HEAVY_REAP_ON_SIGNAL='1', TEST_LINGER='1')
+        p.terminate()
+        self.release('a', p, 143)
+        self.assertFalse((self.p / 'systemctl.calls').exists())
+
+    def test_closed_log_pipe(self):
+        with subprocess.Popen(
+            [HEAVY, 'bash', '-c', 'while ! test -e go; do sleep .02; done; exit 23'],
+            env=self.env | {'HEAVY_RUNLOG': '/dev/stderr'},
+            cwd=self.p,
+            stderr=subprocess.PIPE,
+        ) as p:
+            self.assertIn(b'effective cap', p.stderr.readline())
+            p.stderr.close()
+            (self.p / 'go').touch()
+            self.assertEqual(p.wait(timeout=5), 23)
+
+    def script(self, name, body):
+        script = self.bin / name
+        script.write_text('#!/usr/bin/env bash\n' + body + '\n')
+        script.chmod(0o755)
+        return str(script)
+
+    def test_history_failure(self):
+        import shutil
+
+        jq = shutil.which('jq')
+        for code in ['exit 1', 'exit 0']:
+            self.script('jq', f'if [[ "$1" == -Rn* ]]; then {code}; fi\nexec "{jq}" "$@"')
+            r = self.run_heavy('true', **self.learned())
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(self.logs()[-1]['reserve_mb'], 100)
+
+    def test_history_is_bounded(self):
+        self.history([(3000, 2)] * 6)
+        with (self.p / 'log').open('a') as log:
+            log.write(('x' * 1024 + '\n') * 2048)
+        r = self.run_heavy('true', **self.learned(HEAVY_MEM_MAX='12000M'))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.logs()[-1]['reserve_mb'], 8192)
+
+    def test_available_brackets_anon(self):
+        import threading
+
+        self.memory(40)
+        opts = self.learned(HEAVY_MEM_MAX='64M', HEAVY_RUN_RESERVE_MB='64')
+        p = self.start('a', **opts)
+        stat = next((self.user / 'heavy.slice').glob('*.scope/memory.stat'))
+        stat.unlink()
+        os.mkfifo(stat)
+
+        def release_memory():
+            with stat.open('w') as out:
+                self.memory(104)
+                out.write('anon 67108864\n')
+
+        threading.Thread(target=release_memory, daemon=True).start()
+        r = self.run_heavy('true', **opts, HEAVY_WAIT_MAX_S='0')
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.release('a', p)
+
+    def test_slice_limit_stable_while_busy(self):
+        opts = self.learned(HEAVY_TOTAL_MAX='200M', HEAVY_RUN_RESERVE_MB='40')
+        p = self.start('a', **opts)
+        calls = self.p / 'systemctl.calls'
+        original = calls.read_text()
+        for slots, status in [('1', 75), ('2', 0)]:
+            with self.subTest(slots=slots):
+                r = self.run_heavy(
+                    'true',
+                    **(opts | {'HEAVY_TOTAL_MAX': '16M'}),
+                    HEAVY_MAX_RUNS=slots,
+                    HEAVY_WAIT_MAX_S='0',
+                )
+                self.assertEqual(r.returncode, status, r.stderr)
+                self.assertEqual(calls.read_text(), original)
+                if status == 0:
+                    self.assertIn('200 MB', r.stderr)
+        self.release('a', p)
+
+    def test_slice_enforcement_and_ancestors(self):
+        for sl, mode in [
+            ('bad.slice', 'max'),
+            ('small-child.slice', 'ancestor'),
+            ('disabled.slice', 'disabled'),
+        ]:
+            with self.subTest(sl=sl):
+                r = self.run_heavy('true', **self.learned(HEAVY_SLICE=sl), TEST_BAD_SLICE=mode)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn('falling back to full', r.stderr)
+                self.assertNotIn('--slice=', (self.p / 'systemd.calls').read_text().splitlines()[-1])
+
+    def test_reserved_slices(self):
+        for sl in ('app', 'session', 'user', 'system', 'background'):
+            with self.subTest(sl=sl):
+                self.assertEqual(
+                    self.run_heavy('true', **self.learned(HEAVY_SLICE=sl + '.slice')).returncode, 64
+                )
+
+    def test_slice_budget_includes_anon_and_reserve(self):
+        opts = self.learned(HEAVY_RUN_RESERVE_MB='40', HEAVY_TOTAL_MAX='96M')
+        p = self.start('a', **opts, TEST_ANON_BYTES=str(64 * 1048576))
+        for amount, rc in [(33, 75), (32, 0)]:
+            with self.subTest(amount=amount):
+                r = self.run_heavy(
+                    'true', **(opts | {'HEAVY_RUN_RESERVE_MB': str(amount)}), HEAVY_WAIT_MAX_S='0'
+                )
+                self.assertEqual(r.returncode, rc, r.stderr)
+        self.release('a', p)
+
+    def test_nested_policy_requires_outer_keys(self):
+        opts = self.policy(['key=outer'])
+        p = self.start('a', **opts)
+        for key, rc, message in [('new', 65, 'outside'), ('outer', 0, 'alone')]:
+            with self.subTest(key=key):
+                r = self.run_heavy(
+                    'true',
+                    HEAVY_RUN=str(self.entry(p)),
+                    **opts,
+                    POLICY_NESTED_RECORDS=json.dumps(['key=' + key, 'alone=1']),
+                )
+                self.assertEqual(r.returncode, rc, r.stderr)
+                self.assertIn(message, r.stderr)
+        self.release('a', p)
+
+    def test_inherited_variables(self):
+        import re
+
+        src = HEAVY.read_text()
+        names = set(re.findall(r'(?m)(?:^|[\s;({])([a-zA-Z_]\w*)(?:\[.*?\])?\+?=', src))
+        for line in src.splitlines():
+            if 'read -r ' in line:
+                names.update(re.findall(r'\b[a-z_]\w*\b', line.split('read -r ', 1)[1].split('<')[0]))
+        env = {
+            n: 'inherited-' + n
+            for n in names
+            if n != '_'
+            and not n.startswith('HEAVY_')
+            and n
+            not in (
+                'PATH',
+                'IFS',
+                'LC_ALL',
+                'TZ',
+                'GIT_OPTIONAL_LOCKS',
+                'NODE_OPTIONS',
+                'HOME',
+                'SECONDS',
+            )
+        }
+        env.update(repo='same-db', kind='mine', admission='my-rule')
+        policy = self.script('vars', 'env > policy.env')
+        r = self.run_heavy('bash', '-c', 'env > command.env', HEAVY_POLICY=policy, **env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for path in ('policy.env', 'command.env'):
+            actual = (self.p / path).read_text().splitlines()
+            self.assertEqual([n for n, v in env.items() if f'{n}={v}' not in actual], [])
+
+    def test_policy_eof_and_stdin(self):
+        pol = self.script(
+            'late',
+            r"""cat >/dev/null
+(sleep .25; printf 'arg=cat\0') &""",
+        )
+        r = subprocess.run(
+            [HEAVY, 'false'],
+            input='payload',
+            env=self.env | {'HEAVY_POLICY': pol},
+            cwd=self.p,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual((r.returncode, r.stdout), (0, 'payload'), r.stderr)
+
+    def test_policy_silent_refusal(self):
+        r = self.run_heavy('true', HEAVY_POLICY=self.script('no', 'exit 65'))
+        self.assertEqual(r.returncode, 65)
+        self.assertEqual(len(r.stderr.splitlines()), 1)
+
+    def test_policy_timeout(self):
+        pol = self.script('stuck', 'sleep 13 &')
+        start = time.monotonic()
+        r = self.run_heavy('true', HEAVY_POLICY=pol)
+        self.assertEqual(r.returncode, 64, r.stderr)
+        self.assertLess(time.monotonic() - start, 12)
+
+    def test_policy_cancel(self):
+        pol = self.script('stuck', r"""printf 'arg=private\0'; echo $$ > policy.pid; exec sleep 20""")
+        p = self.launch('a', HEAVY_POLICY=pol)
+        self.await_(lambda: (self.p / 'policy.pid').exists())
+        p.terminate()
+        self.assertEqual(p.wait(timeout=2), 143)
+        self.assertFalse(list((self.p / 'state').glob('heavy-policy.*')))
+        self.await_(
+            lambda: not Path('/proc/' + (self.p / 'policy.pid').read_text().strip()).exists(), timeout=2
+        )
+
+    def test_detached_default(self):
+        owner = self.start('owner', HEAVY_MAX_RUNS='1')
+        parent = self.launch(
+            'parent',
+            heavy=None,
+            cmd=[
+                'bash',
+                '-c',
+                '"$1" touch detached & while ! test -e bye;do sleep .02;done',
+                '_',
+                str(HEAVY),
+            ],
+        )
+        self.await_(lambda: 'waiting for a run slot' in (self.p / 'parent.err').read_text())
+        (self.p / 'bye').touch()
+        parent.wait(timeout=3)
+        self.release('owner', owner)
+        self.await_(lambda: (self.p / 'detached').exists(), timeout=4)
+
+    def test_mutex_grace(self):
+        ledger = self.p / 'lock.runs'
+        ledger.mkdir()
+        with (ledger / 'lock').open('w') as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            p = self.launch('a', cmd=['true'], HEAVY_WAIT_MAX_S='1')
+            time.sleep(1.5)
+        self.assertEqual(p.wait(timeout=5), 0)
+
+    def test_status_mutex_timeout(self):
+        ledger = self.p / 'lock.runs'
+        ledger.mkdir()
+        with (ledger / 'lock').open('w') as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            p = self.launch('a', cmd=['--status'])
+            self.assertEqual(p.wait(timeout=6), 75)
+
+    def test_status_formats_outside_mutex(self):
+        import shutil
+
+        p = self.start('a')
+        self.script(
+            'jq',
+            f'''if [[ "$*" == *ticket* ]]; then
+flock -n "$HEAVY_LOCK.runs/lock" true || touch busy
+fi
+exec "{shutil.which('jq')}" "$@"''',
+        )
+        r = self.run_heavy('--status', '--json')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((self.p / 'busy').exists())
+        self.release('a', p)
+
+    def test_read_only_samples(self):
+        r = self.run_heavy('bash', '-c', 'exit 23', HEAVY_STATE_DIR='/proc', HEAVY_SKIP_SYSTEMD='1')
+        self.assertEqual(r.returncode, 23, r.stderr)
+
+    def test_private_note_and_zombie_cleanup(self):
+        p = self.start(
+            'a',
+            cmd=[
+                'bash',
+                '-c',
+                'echo hi > "$HEAVY_NOTE_FILE"; echo "$HEAVY_NOTE_FILE" > note.path; touch a.start; exec sleep 12',
+            ],
+        )
+        note = Path((self.p / 'note.path').read_text().strip())
+        mode = note.stat().st_mode & 0o777
+        p.kill()
+        time.sleep(1.4)
+        metrics = list((self.p / 'state').glob('*.metrics'))
+        stamps = [f.stat().st_mtime_ns for f in metrics]
+        time.sleep(1.2)
+        with self.subTest(check='sampler'):
+            self.assertEqual(stamps, [f.stat().st_mtime_ns for f in metrics if f.exists()])
+        with self.subTest(check='privacy'):
+            self.assertEqual(mode, 0o600)
+        p.wait()
+        self.run_heavy('true')
+        self.assertFalse(list((self.p / 'state').glob('heavy-peak.*')))
+        self.assertFalse(note.exists())
+
+    def test_logging_off_by_default(self):
+        import shutil
+
+        sysdir = self.p / 'sys/class/thermal/thermal_zone0'
+        sysdir.mkdir(parents=True)
+        (sysdir / 'temp').write_text('50000\n')
+        self.script(
+            'git',
+            f'''if [[ "$1" == diff ]]; then touch tree-read; fi
+exec "{shutil.which('git')}" "$@"''',
+        )
+        subprocess.check_call(['git', 'init', '-q'], cwd=self.p, env=self.env)
+        subprocess.check_call(
+            ['git', 'commit', '-qm', 'empty', '--allow-empty'], cwd=self.p, env=self.env
+        )
+        r = self.run_heavy('true')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        row = self.logs()[-1]
+        self.assertEqual((row['tree'], row['max_temp_c'], row['throttled_ms']), (None, None, None))
+        self.assertFalse((self.p / 'tree-read').exists())
+
+    def test_slow_tree_does_not_delay_command_or_hold_descriptors(self):
+        import shutil
+
+        self.script(
+            'git',
+            f'''if [[ "$1" == diff ]]; then
+echo "$GIT_OPTIONAL_LOCKS" > locked
+sleep 8
+fi
+exec "{shutil.which('git')}" "$@"''',
+        )
+        for args in [('init', '-q'), ('commit', '--allow-empty', '-qm', 'init')]:
+            subprocess.check_call(['git', *args], env=self.env, cwd=self.p)
+        p = self.launch('a', cmd=['touch', 'a.start'], HEAVY_LOG_TREE='1')
+        self.await_(lambda: (self.p / 'locked').exists())
+        time.sleep(0.3)
+        with self.subTest(check='delay'):
+            self.assertTrue(self.started('a'))
+        with self.subTest(check='locks'):
+            self.assertEqual((self.p / 'locked').read_text().strip(), '0')
+        leaks = []
+        for proc in Path('/proc').glob('[0-9]*'):
+            if proc.name == str(p.pid):
+                continue
+            for fd in (proc / 'fd').glob('[789]'):
+                try:
+                    if os.readlink(fd).startswith(self.env['HEAVY_LOCK']):
+                        leaks.append(str(fd))
+                except OSError:
+                    pass
+        with self.subTest(check='fds'):
+            self.assertEqual(leaks, [])
+        self.assertEqual(p.wait(timeout=6), 0)
+        self.assertIsNone(self.logs()[-1]['tree'])
+
+    def test_classifier_and_summary_identity(self):
+        for script, kind in [('integration-utils', 'build'), ('test:integration', 'integration')]:
+            with self.subTest(script=script):
+                self.run_heavy('true', '--filter', script, 'build')
+                self.assertEqual(self.logs()[-1]['kind'], kind)
+        with (self.p / 'log').open('w') as out:
+            for prog in ['a', 'a', 'b']:
+                out.write(
+                    json.dumps(dict(kind='build', repo='demo', tree='abc', rc=0, secs=3, prog=prog))
+                    + '\n'
+                )
+        data = json.loads(self.run_heavy('--summary', '0', '--json').stdout)
+        self.assertEqual(data['kinds'][0]['runs'], 3)
+        self.assertEqual([(row['prog'], row['repeats']) for row in data['repeats']], [('a', 1)])
+
+    def test_legacy_head_and_unknown_reserve(self):
+        self.start('owner')
+        old = self.launch('old', heavy=ROOT / 'tests/fixtures/heavy-0.2.1', HEAVY_MEM_MAX='300M')
+        self.waiting('old', old, 'waiting for memory')
+        r = self.run_heavy('true', HEAVY_WAIT_MAX_S='0', HEAVY_MEM_MAX='20M', **self.pass_options())
+        self.assertEqual(r.returncode, 75, r.stderr)
+        data = json.loads(self.run_heavy('--status', '--json').stdout)
+        self.assertIsNone(data['waiting'][0]['reserve_mb'])
+
+    def test_orphan_anon_credit_and_key_diagnostic(self):
+        opts = self.learned(HEAVY_RUN_RESERVE_MB='100', TEST_ANON_BYTES=str(50 * 1048576))
+        p = self.start('a', **opts, **self.policy(['key=db']))
+        unit = self.entry(p).read_text().splitlines()[0].split()[8]
+        for orphan in (False, True):
+            with self.subTest(orphan=orphan):
+                if orphan:
+                    p.kill()
+                    p.wait()
+                r = self.run_heavy('true', HEAVY_WAIT_MAX_S='0', **self.policy(['key=db']))
+                self.assertEqual(r.returncode, 75)
+                self.assertIn(unit + '.scope' if orphan else str(p.pid), r.stderr)
+        r = self.run_heavy('true', HEAVY_WAIT_MAX_S='0')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.logs()[-1]['held_mb_at_start'], 50)
 
 
 if __name__ == '__main__':

@@ -249,7 +249,8 @@ printf 'populated 0\nfrozen 0\n' > "$cg/cgroup.events"
 exit "$rc"
 STUB
 check 'capped status 137' expect_rc 137 env HEAVY_SKIP_SYSTEMD=0 "$heavy" bash -c 'sleep 1.2; exit 137'
-check 'cap kill diagnostic' grep -Eq 'killed at the [0-9]+ MB cap \(peak 5 MB\)' "$TEST_TMP/err"
+check 'cap kill diagnostic' grep -Eq 'exit 137.*[0-9]+ MB cap \(peak 5 MB\)' "$TEST_TMP/err"
+check 'kill causes include per-run cap and slice' grep -Eq 'cap.*slice.*another kill' "$TEST_TMP/err"
 check 'sampled peak logged' jq -se 'last.peak_mb == 5 and last.rc == 137' "$XDG_STATE_HOME/heavy/heavy-runs.jsonl"
 check 'sampler ran with fd 9 closed' bash -c 'test -f "$1" && test ! -e "$2"' _ "$SAMPLER_SEEN" "$SAMPLER_FD_LEAK"
 check 'scope swap and memory flags' grep -Eq -- '-p MemoryMax=[0-9]+M -p MemorySwapMax=0 --' "$SYSTEMD_CALLS"

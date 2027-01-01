@@ -73,6 +73,12 @@ raise SystemExit('allocation unexpectedly survived')
 try:
     print('user bus: available', flush=True)
     survivor, survivor_unit = launch('survivor', survivor_source)
+    blocked = subprocess.run([heavy, 'touch', str(tmp/'over-budget')],
+        env=dict(os.environ, HEAVY_RUN_RESERVE_MB='250', HEAVY_WAIT_MAX_S='0'),
+        text=True, capture_output=True, timeout=10)
+    assert blocked.returncode == 75 and 'slice' in blocked.stderr, blocked
+    assert not (tmp/'over-budget').exists()
+    print('slice: 16 + 250 MiB exceeds 256 MiB, second run waited (rc=75)', flush=True)
     victim, victim_unit = launch('victim', victim_source)
     sl = os.environ['HEAVY_SLICE']
     print(f'private slice: {sl}', flush=True)
