@@ -783,11 +783,9 @@ if [ "$admission" = learned ]; then
 fi
 info=$(ext jq -nc --arg repo "$repo" --arg kind "$kind" '{repo:$repo,kind:$kind}' 2>/dev/null) || info='{}'
 
-mode=exclusive entry_unit=$unit mode_message=
-if [ "${HEAVY_SKIP_SYSTEMD:-0}" = 1 ] || ! ext systemd-run --user --scope --quiet --unit="$unit-probe" -- true 2>/dev/null; then
-  entry_unit=none
-  mode_message='systemd scope unavailable or skipped; running uncapped, still under the lock'
-else
+check_destination() {
+  local controllers ancestor limit limit_mb
+  mode=exclusive mode_message=
   controllers=
   IFS= read -r controllers 2>/dev/null < "$app_cg/cgroup.controllers" || true
   if [[ " $controllers " != *' memory '* ]]; then
@@ -804,9 +802,18 @@ else
       fi
     done
   fi
+}
+mode=exclusive entry_unit=$unit mode_message=
+if [ "${HEAVY_SKIP_SYSTEMD:-0}" = 1 ] || ! ext systemd-run --user --scope --quiet --unit="$unit-probe" -- true 2>/dev/null; then
+  entry_unit=none
+  mode_message='systemd scope unavailable or skipped; running uncapped, still under the lock'
+else
+  check_destination
 fi
 fallback() {
   echo 'heavy: learned slice limit unavailable; falling back to full admission' >&2
+  # A limit in app.slice or its parents may have changed while queued.
+  if [ "$mode" = budget ]; then check_destination; fi
   admission=full entry_slice=app.slice run_reserve=$((max_bytes / 1048576))
   if [[ -n "$entry" ]] && ! write_entry waiting 0; then echo 'heavy: cannot update waiting entry' >&2; exit 75; fi
 }

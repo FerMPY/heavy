@@ -1611,6 +1611,22 @@ printf 'key=db\0'""",
                     proc.wait()
                     self.fail('wrapper waited indefinitely after command exit')
 
+    def test_fallback_is_exclusive_after_limit_change(self):
+        p = self.start('owner', HEAVY_MAX_RUNS='1')
+        opts = self.learned(HEAVY_RUN_RESERVE_MB='25', HEAVY_MEM_MAX='64M')
+        q = self.launch('first', **opts)
+        self.waiting('first', q, 'waiting for a run slot')
+        r = self.launch('second', **opts)
+        self.waiting('second', r, 'waiting in line')
+        (self.user / 'memory.max').write_text('100663296\n')
+        self.release('owner', p)
+        self.await_(lambda: self.started('first'))
+        self.assertIn(' running exclusive 64 ', self.entry(q).read_text())
+        self.waiting('second', r, 'waiting for the lock')
+        self.release('first', q)
+        self.await_(lambda: self.started('second'))
+        self.release('second', r)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
