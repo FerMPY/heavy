@@ -655,7 +655,8 @@ trap cleanup EXIT
 # other fatal signal leave the claim for the orphan sweep.
 in_command=0 rc=0
 for sig in HUP INT QUIT PIPE USR1 USR2 TERM; do
-  trap 'in_command=0; exit $((128 + $(kill -l '"$sig"')))' "$sig"
+  # A deferred trap sees the foreground status even if it runs before rc=$?.
+  trap 'status=$?; if (( in_command )); then rc=$status; fi; in_command=0; exit $((128 + $(kill -l '"$sig"')))' "$sig"
 done
 { exec 9>"$LOCK"; } || { echo "heavy: cannot open lock $LOCK (${origins[lock]})" >&2; exit 64; }
 { [[ -d "$LEDGER" ]] || ext mkdir -p -- "$LEDGER"; } && { exec 8>"$LEDGER/lock"; } || {

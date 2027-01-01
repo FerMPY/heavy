@@ -1627,6 +1627,15 @@ printf 'key=db\0'""",
         self.await_(lambda: self.started('second'))
         self.release('second', r)
 
+    def test_group_term_reaps_populated_scope(self):
+        p = self.start('both', HEAVY_REAP_ON_SIGNAL='1', TEST_LINGER='1')
+        unit = self.entry(p).read_text().splitlines()[0].split()[8]
+        os.killpg(p.pid, signal.SIGTERM)
+        self.assertEqual(p.wait(timeout=4), 143)
+        calls = self.p / 'systemctl.calls'
+        self.assertIn('stop ' + unit + '.scope', calls.read_text() if calls.exists() else '')
+        self.assertEqual(self.entries(), [])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
