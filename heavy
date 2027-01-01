@@ -312,13 +312,17 @@ while IFS= read -r -d '' pair; do
   esac
   inherited+=("$pair")
 done < /proc/$$/environ
-child() {
+# Restore exports in the child only. A deferred trap in the owner must never
+# use an inherited value for a cleanup path or a process id.
+invoke_child() {
   local -x "${inherited[@]}" 2>/dev/null || :
-  ext "$@"
+  case "$(type -t -- "$1")" in builtin|function) "$@" ;; *) exec -- "$@" ;; esac
 }
-run_command() {
-  if [ "$stderr_closed" = 1 ]; then child "$@" 2>&-; else child "$@"; fi
-}
+run_command() (
+  exec 7>&- 8>&- 9>&-
+  if [ "$stderr_closed" = 1 ]; then exec 2>&-; fi
+  invoke_child "$@"
+)
 if [ -n "$report_mode" ]; then
   command -v jq >/dev/null || { echo 'heavy: status and summary require jq' >&2; exit 64; }
 fi
@@ -388,7 +392,7 @@ run_policy() {
     exec 7>&- 8>&- 9>&-
     set -- "${values[policy]}" "${command_args[@]}"
     export HEAVY_NESTED=$nested
-    child exec timeout -k 1 10 bash -o pipefail -c '
+    invoke_child timeout -k 1 10 bash -o pipefail -c '
       {
         "$@" 2>&1 >&3 3>&- | {
           IFS= read -r -N 1 first || exit 1
@@ -813,7 +817,7 @@ slice_limit() {
   read -r limit < "$dir/memory.max" && [[ "$limit" =~ ^[123456789][0123456789]{0,17}$ ]] &&
     read -r controllers < "$dir/cgroup.controllers" && [[ " $controllers " == *' memory '* ]] || return 1
   budget=$((limit / 1048576))
-  while [[ "${dir%/*}" != "$user_cg" ]]; do
+  while [[ "${dir%/*}" != "$CGROOT" ]]; do
     dir=${dir%/*}
     read -r limit < "$dir/memory.max" && [ "$limit" = max ] || return 1
   done

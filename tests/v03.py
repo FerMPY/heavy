@@ -88,6 +88,8 @@ class Scheduler(unittest.TestCase):
         )
         self.app = self.user / 'app.slice'
         self.app.mkdir(parents=True)
+        for ancestor in (self.user, self.user.parent, self.user.parent.parent):
+            (ancestor / 'memory.max').write_text('max\n')
         (self.app / 'cgroup.controllers').write_text('cpu memory io\n')
         self.env['TEST_USER_CG'] = str(self.user)
         self.bin = self.p / 'bin'
@@ -1068,6 +1070,17 @@ with open(os.environ['HEAVY_NOTE_FILE'],'w') as f:
                 (self.p / (sig + '.release')).touch()
                 p.wait(timeout=4)
 
+    def test_signal_cleanup_cannot_see_child_environment(self):
+        sentinel = self.p / 'keep-me'
+        sentinel.touch()
+        r = self.run_heavy(
+            'bash', '-c', 'kill -TERM "$PPID"', HEAVY_SKIP_SYSTEMD='1', entry=str(sentinel)
+        )
+        self.assertEqual(r.returncode, 143, r.stderr)
+        self.assertTrue(sentinel.exists())
+        self.assertEqual(self.entries(), [])
+        self.assertFalse((self.p / 'lock.holder').exists())
+
     def test_wrapper_signal_does_not_reap(self):
         p = self.start('a', HEAVY_REAP_ON_SIGNAL='1', TEST_LINGER='1')
         p.terminate()
@@ -1160,6 +1173,17 @@ with open(os.environ['HEAVY_NOTE_FILE'],'w') as f:
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertIn('falling back to full', r.stderr)
                 self.assertNotIn('--slice=', (self.p / 'systemd.calls').read_text().splitlines()[-1])
+
+    def test_slice_ancestor_changes_while_waiting(self):
+        p = self.start('owner', HEAVY_MAX_RUNS='1')
+        q = self.launch('next', **self.learned(HEAVY_RUN_RESERVE_MB='25'))
+        self.waiting('next', q, 'waiting for a run slot')
+        (self.user / 'memory.max').write_text('33554432\n')
+        self.release('owner', p)
+        self.await_(lambda: self.started('next'))
+        self.assertIn('falling back to full', (self.p / 'next.err').read_text())
+        self.assertNotIn('--slice=', (self.p / 'systemd.calls').read_text().splitlines()[-1])
+        self.release('next', q)
 
     def test_reserved_slices(self):
         for sl in ('app', 'session', 'user', 'system', 'background'):
