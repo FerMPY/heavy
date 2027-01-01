@@ -109,19 +109,19 @@ HEAVY_NOTE_FILE       —                exported private JSON note path
 HEAVY_LOADAVG         —                /proc/loadavg (test hook)
 HEAVY_SYSFS_ROOT      —                /sys (sensor test hook)
 
-Learned: p80 of the last 60 matching repo/kind peaks (runs >=2 s), plus 10%,
-clamped to 2048 MB..mem_max; fewer than 5 samples uses min(8192, mem_max).
-Beside peers, unused reservations plus this reserve must leave margin_mb free;
-alone, min_avail_mb suffices. Caps stay mem_max in a runtime-limited user slice.
-A failed slice limit falls back to full admission. Keys never overlap; key-only
-waiters do not block the queue. Small fitting runs may pass a memory-blocked head
-for pass_wait_s after its first memory shortage, unless the head now fits.
+Learned uses the last 2 MB of history, p80 of up to 60 repo/kind peaks (>=2 s)
+plus 10%, clamped to 2048 MB..mem_max. Under 5 samples uses min(8192, mem_max).
+Alone, require min_avail_mb and cap at min(mem_max, available - reserve_mb).
+With peers, leave margin_mb after unused reservations and this run's reserve.
+All learned reserves must fit the verified slice, counting higher actual usage.
+A missing limit falls back to full. Key-only waiters do not block other keys.
+Passing requires both size limits and the memory-blocked head's pass_wait_s.
 
 Policy: absolute executable, called once in cwd, no locks, stdin /dev/null, 10 s.
 Output NUL-terminated kind=, repo=, reserve_mb=, mem_max=, key= (repeatable),
 alone=1, arg= (repeatable, replaces the command). Exit 65 refuses; other failures
 or invalid records exit 64. Stderr is always forwarded. Nested calls receive
-HEAVY_NESTED=1. They honor arg= and refusal, warn on alone=1, and refuse
+  HEAVY_NESTED=1. They honor arg= and refusal, warn on alone=1, and refuse
 keys the outer run does not hold.
 Use positive whole MB for reserve_mb, an IEC size for mem_max, and nonempty
 labels for repo, kind and keys. The last scalar wins. See examples/policy.sh.
@@ -292,7 +292,7 @@ avail_mb() {
   local name kb
   while read -r name kb _; do
     if [ "$name" = MemAvailable: ]; then
-      [[ "$kb" =~ ^[0-9]{1,13}$ ]] || break
+      [[ "$kb" =~ ^[0123456789]{1,13}$ ]] || break
       available=$((10#$kb / 1024)); return 0
     fi
   done 2>/dev/null < "$meminfo"
@@ -309,16 +309,16 @@ ext() { "$@" 7>&- 8>&- 9>&-; }
 inherited=()
 while IFS= read -r -d '' pair; do
   case "${pair%%=*}" in
-    HEAVY_RUN|HEAVY_NOTE_FILE|HEAVY_NESTED|[0-9]*|*[!a-zA-Z0-9_]*|'') continue ;;
+    HEAVY_RUN|HEAVY_NOTE_FILE|HEAVY_NESTED|[0123456789]*|*[!a-zA-Z0-9_]*|'') continue ;;
   esac
   inherited+=("$pair")
 done < /proc/$$/environ
 child() {
   local -x "${inherited[@]}" 2>/dev/null || :
-  "$@"
+  ext "$@"
 }
 run_command() {
-  if [ "$stderr_closed" = 1 ]; then ext child "$@" 2>&-; else ext child "$@"; fi
+  if [ "$stderr_closed" = 1 ]; then child "$@" 2>&-; else child "$@"; fi
 }
 if [ -n "$report_mode" ]; then
   command -v jq >/dev/null || { echo 'heavy: status and summary require jq' >&2; exit 64; }
@@ -592,7 +592,7 @@ rewrite_holder() {
   if [ "$failed" = 0 ]; then
     # Sort with Bash arrays so whitespace and newlines in lock paths stay literal.
     for path in "$LEDGER"/*.run; do
-      if read -r _ _ e_ticket _ e_state _ < "$path" && [[ "$e_state" = running && "$e_ticket" =~ ^[1-9][0-9]{0,17}$ ]]; then
+      if read -r _ _ e_ticket _ e_state _ < "$path" && [[ "$e_state" = running && "$e_ticket" =~ ^[123456789][0123456789]{0,17}$ ]]; then
         insert_ticket "$path"
       fi
     done
@@ -777,7 +777,7 @@ if [ "$admission" = learned ]; then
       | sort
       | if length<5 then ([8192,$cap]|min)
         else .[((length*0.8|ceil)-1)]*11/10|ceil|([.,2048]|max)|([.,$cap]|min) end
-    ') 2>/dev/null && [[ "$estimate" =~ ^[1-9][0-9]{0,11}$ ]]; then run_reserve=$estimate
+    ') 2>/dev/null && [[ "$estimate" =~ ^[123456789][0123456789]{0,11}$ ]]; then run_reserve=$estimate
     else run_reserve=$((run_reserve < 8192 ? run_reserve : 8192)); fi
   fi
 fi
@@ -817,7 +817,7 @@ fi
 slice_limit() {
   local dir limit controllers
   dir=$(slice_path "$1")
-  read -r limit < "$dir/memory.max" && [[ "$limit" =~ ^[1-9][0-9]{0,17}$ ]] &&
+  read -r limit < "$dir/memory.max" && [[ "$limit" =~ ^[123456789][0123456789]{0,17}$ ]] &&
     read -r controllers < "$dir/cgroup.controllers" && [[ " $controllers " == *' memory '* ]] || return 1
   budget=$((limit / 1048576))
   while [[ "${dir%/*}" != "$user_cg" ]]; do
@@ -1032,7 +1032,7 @@ remove_samples() {
   ext rmdir -- "$1" 2>/dev/null
 }
 for dir in "$state"/heavy-peak.*; do
-  [[ -d "$dir" && ! -L "$dir" && "${dir##*/}" =~ ^heavy-peak\.([1-9][0-9]*)\.[a-zA-Z0-9]{6}$ ]] || continue
+  [[ -d "$dir" && ! -L "$dir" && "${dir##*/}" =~ ^heavy-peak\.([123456789][0123456789]*)\.[a-zA-Z0-9]{6}$ ]] || continue
   kill -0 "${BASH_REMATCH[1]}" 2>/dev/null || remove_samples "$dir" || :
 done
 export HEAVY_NOTE_FILE=/dev/null
@@ -1138,7 +1138,7 @@ if [ -n "$sampler" ]; then
 fi
 finish_entry
 if [ -n "$tree_pid" ]; then
-  if wait "$tree_pid" && read -r tree < "$peak_file.tree" && [[ "$tree" =~ ^[a-f0-9]{40,64}$ ]]; then tree_json=\"${tree:0:12}\"; fi
+  if wait "$tree_pid" && read -r tree < "$peak_file.tree" && [[ "$tree" =~ ^[abcdef0123456789]{40,64}$ ]]; then tree_json=\"${tree:0:12}\"; fi
   tree_pid=
 fi
 peak_json=null
