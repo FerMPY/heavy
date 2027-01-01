@@ -1511,6 +1511,29 @@ exec "{shutil.which('git')}" "$@"''',
             entry.chmod(0o600)
         self.release('owner', p)
 
+    def test_exported_shell_options(self):
+        p = self.start('owner', HEAVY_MAX_RUNS='1')
+        r = self.run_heavy('true', SHELLOPTS='noglob', HEAVY_WAIT_MAX_S='0')
+        self.release('owner', p)
+        with self.subTest(option='noglob'):
+            self.assertEqual(r.returncode, 75, r.stderr)
+        pol = self.script(
+            'silent',
+            r"""env > policy.env
+printf 'key=db\0'""",
+        )
+        for options in [
+            {'SHELLOPTS': ''},
+            {'SHELLOPTS': 'noexec'},
+            {'BASHOPTS': 'nullglob'},
+            {'SHELLOPTS': 'noglob', 'BASHOPTS': ''},
+        ]:
+            with self.subTest(options=options):
+                r = self.run_heavy('env', HEAVY_POLICY=pol, **options)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                for output in (r.stdout, (self.p / 'policy.env').read_text()):
+                    self.assertNotRegex(output, r'(?m)^(SHELLOPTS|BASHOPTS)=')
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

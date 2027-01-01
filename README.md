@@ -7,10 +7,11 @@ Version 0.3.0 is a single Bash file you can copy or vendor independently.
 
 ## Requirements
 
-Linux, Bash 4 or newer, util-linux `flock`, coreutils and `awk`. Install jq 1.6
+Linux, Bash 4 or newer, util-linux `flock`, coreutils with `env -S` and `awk`. Install jq 1.6
 or newer for the run log, learned admission, policies, status and summary. Plain
 runs still work without jq and print a log warning. Git enables worktree grouping
 and tree fingerprints.
+Run the executable directly. It removes `SHELLOPTS` and `BASHOPTS` before starting Bash, so neither reaches the policy or command.
 
 Memory caps need a systemd user session and cgroup v2 with memory delegation.
 Without an available scope, commands run alone under the lock. Sampling

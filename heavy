@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/usr/bin/env -S -u SHELLOPTS -u BASHOPTS bash
 # Run builds under a memory budget.
 # Children never inherit the lock. Command text is private unless explicitly enabled.
 set -euo pipefail
