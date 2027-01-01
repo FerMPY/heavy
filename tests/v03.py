@@ -32,7 +32,7 @@ with open(os.environ['SYSTEMD_CALLS'],'a') as f: f.write(' '.join(a)+'\n')
 rc=subprocess.call(cmd)
 if os.environ.get('TEST_LINGER') != '1':
     (cg/'cgroup.events').write_text('populated 0\n')
-sys.exit(rc)
+sys.exit(rc if rc>=0 else 128-rc)
 '''
 SYSTEMCTL = r'''#!/usr/bin/env python3
 import os, sys
@@ -42,6 +42,7 @@ sys.exit(int(os.environ.get('TEST_SLICE_FAIL','0')))
 COMMAND = r'''import os, pathlib, sys, time
 p=pathlib.Path(sys.argv[1]); p.with_suffix('.start').touch()
 while not p.with_suffix('.release').exists(): time.sleep(.02)
+if os.environ.get('TEST_SIGNAL'): os.kill(os.getpid(),int(os.environ['TEST_SIGNAL']))
 sys.exit(int(os.environ.get('TEST_RC','0')))
 '''
 
@@ -50,7 +51,7 @@ class Scheduler(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(dir=os.environ['TEST_TMP'])
         self.p = Path(self.tmp.name)
         self.env = dict(os.environ)
-        self.env.update(HEAVY_SKIP_SYSTEMD='0', HEAVY_MEM_MAX='100M', HEAVY_RESERVE_MB='20',
+        self.env.update(HEAVY_SYSFS_ROOT=str(self.p/'sys'),HEAVY_SKIP_SYSTEMD='0', HEAVY_MEM_MAX='100M', HEAVY_RESERVE_MB='20',
                         HEAVY_MIN_AVAIL_MB='0', HEAVY_MAX_RUNS='0', HEAVY_WAIT_MAX_S='12',
                         HEAVY_LOCK=str(self.p/'lock'), HEAVY_STATE_DIR=str(self.p/'state'),
                         HEAVY_RUNLOG=str(self.p/'log'), HEAVY_MEMINFO=str(self.p/'meminfo'),
@@ -126,6 +127,10 @@ class Scheduler(unittest.TestCase):
     def test_learned_percentile_and_short_history(self):
         self.memory(50000)
         self.history([(n,2) for n in [1000,2000,3000,4000,5000]]+[(99999,1)]*10)
+        with (self.p/'log').open('a') as log:
+            for repo,kind in [('unrelated','other'),(self.p.name,'build')]:
+                for _ in range(10):
+                    log.write(json.dumps(dict(repo=repo,kind=kind,secs=2,peak_mb=9000))+'\n')
         p=self.start('a',**self.learned(HEAVY_MEM_MAX='12000M'))
         self.assertEqual(self.reserve(p),4400)
         calls=(self.p/'systemd.calls').read_text(); self.assertIn('MemoryMax=12000M',calls); self.assertIn('--slice=heavy.slice',calls)
@@ -152,6 +157,23 @@ class Scheduler(unittest.TestCase):
         (self.user/'heavy.slice'/(unit+'.scope')/'memory.stat').unlink()
         q=self.launch('c',**self.learned(HEAVY_RUN_RESERVE_MB='150')); self.waiting('c',q,'waiting for memory')
         self.release('a',p); self.await_(lambda:self.started('c')); self.release('c',q)
+
+    def test_learned_solo_threshold_and_peer_margin(self):
+        self.memory(90)
+        opts=self.learned(HEAVY_MEM_MAX='300M',HEAVY_RUN_RESERVE_MB='30',
+                          HEAVY_MIN_AVAIL_MB='91',HEAVY_WAIT_MAX_S='0')
+        self.assertEqual(self.run_heavy('true',**opts).returncode,75)
+        self.memory(91)
+        p=self.start('a',**opts)
+        self.assertIn('MemoryMax=300M',(self.p/'systemd.calls').read_text())
+        # The same minimum applies only when alone. Here exactly 40 MB remains.
+        b=opts|dict(HEAVY_RUN_RESERVE_MB='21')
+        result=self.run_heavy('true',**b)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertEqual(self.logs()[-1]['held_mb_at_start'],30)
+        self.memory(90)
+        self.assertEqual(self.run_heavy('true',**b).returncode,75)
+        self.release('a',p)
 
     def test_mixed_reservations_both_orders(self):
         for first,second in [(self.learned(HEAVY_RUN_RESERVE_MB='200'),{}),({},self.learned(HEAVY_RUN_RESERVE_MB='110'))]:
@@ -265,8 +287,12 @@ sys.exit(int(os.environ.get('POLICY_RC','0')))
 
     def test_passing_deadline_expires_from_head_first_memory_wait(self):
         p,q=self.blocked_head()
-        # A zero-second window is closed even while a small job fits.
+        # Both a disabled window and a positive expired window block passers.
         r=self.launch('small',HEAVY_MEM_MAX='30M',**self.pass_options(wait=0)); self.waiting('small',r,'waiting in line')
+        time.sleep(2.1)  # Let a full poll elapse after the head reported its shortage.
+        result=self.run_heavy('true',HEAVY_MEM_MAX='30M',HEAVY_WAIT_MAX_S='0',**self.pass_options(wait=2))
+        self.assertEqual(result.returncode,75,result.stderr)
+        self.assertIn('waiting in line',result.stderr)
         self.release('owner',p); self.await_(lambda:self.started('head')); self.assertFalse(self.started('small'))
         self.release('head',q); self.await_(lambda:self.started('small')); self.release('small',r)
 
@@ -287,21 +313,26 @@ sys.exit(int(os.environ.get('POLICY_RC','0')))
         self.release('owner',p); self.await_(lambda:self.started('next')); self.assertFalse(self.started('small'))
         self.release('next',next_); self.await_(lambda:self.started('small')); self.release('small',r)
 
+    def race_passers(self, cap):
+        names=[f's{i}' for i in range(5)]
+        contenders=[self.launch(name,HEAVY_MEM_MAX=f'{cap}M',**self.pass_options(limit=cap)) for name in names]
+        # Every contender must either start or report waiting. Crashes cannot count.
+        self.await_(lambda:all(self.started(name) or 'waiting in line' in
+                               (self.p/(name+'.err')).read_text() for name in names))
+        self.assertTrue(all(proc.poll() is None for proc in contenders))
+        self.assertEqual(sum(self.started(name) for name in names),1)
+        status=json.loads(self.run_heavy('--status','--json').stdout)
+        running={row['pid'] for row in status['running']}
+        self.assertEqual(sum(proc.pid in running for proc in contenders),1)
+
     def test_passers_racing_one_slot(self):
-        p,q=self.blocked_head(HEAVY_MAX_RUNS='2')
-        contenders=[self.launch('s'+str(i),HEAVY_MEM_MAX='30M',**self.pass_options()) for i in range(5)]
-        self.await_(lambda:any(self.started('s'+str(i)) for i in range(5)))
-        # All contenders have made an admission attempt under the mutex.
-        self.await_(lambda:all(proc.poll() is not None or any(text.splitlines()[0].split()[3]==str(proc.pid) and text.splitlines()[1].split()[7]!='none' for _,text in self.entries()) or self.started('s'+str(i)) for i,proc in enumerate(contenders)))
-        self.assertEqual(sum(self.started('s'+str(i)) for i in range(5)),1)
+        self.blocked_head(HEAVY_MAX_RUNS='2')
+        self.race_passers(30)
 
     def test_passers_racing_same_memory(self):
         self.memory(190)
-        p,q=self.blocked_head()
-        contenders=[self.launch('s'+str(i),HEAVY_MEM_MAX='60M',**self.pass_options(limit=60)) for i in range(5)]
-        self.await_(lambda:any(self.started('s'+str(i)) for i in range(5)))
-        self.await_(lambda:all(any(text.splitlines()[0].split()[3]==str(proc.pid) and text.splitlines()[1].split()[7]!='none' for _,text in self.entries()) or self.started('s'+str(i)) for i,proc in enumerate(contenders)))
-        self.assertEqual(sum(self.started('s'+str(i)) for i in range(5)),1)
+        self.blocked_head()
+        self.race_passers(60)
 
     def test_swap_and_load_gate(self):
         self.memory(1000)
@@ -316,7 +347,7 @@ sys.exit(int(os.environ.get('POLICY_RC','0')))
         self.memory(1000)
         p=self.start('other')
         for name,enabled in [('off','0'),('on','1')]:
-            q=self.start(name,HEAVY_REAP_ON_SIGNAL=enabled,TEST_LINGER='1',TEST_RC='137')
+            q=self.start(name,HEAVY_REAP_ON_SIGNAL=enabled,TEST_LINGER='1',TEST_SIGNAL='9')
             unit=self.entry(q).read_text().splitlines()[0].split()[8]
             self.release(name,q,137)
             calls=(self.p/'systemctl.calls').read_text() if (self.p/'systemctl.calls').exists() else ''
