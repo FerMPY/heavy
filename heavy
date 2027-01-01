@@ -140,7 +140,7 @@ Each run has ticket, pid, state, repo, kind, admission, reserve_mb, age_s, unit,
 orphan and reason. Summary defaults to 7 days. Use 0 for all history.
   {"version":1,"days":7,"kinds":[],"heat":{"max_temp_c":null,"throttled_ms":null},"repeats":[]}
 Each kind has kind, runs, wait_s (p50/p95/total), duration_s (p50), peak_mb
-(p95), over_reserve and rc137. Each repeat has repo, kind, tree, successful_runs
+(p95), over_reserve and rc137. Each repeat has repo, kind, prog, tree, successful_runs
 and repeats. A repeat counts a success after the first on an unchanged tree.
 
 Exit: command status; 75 when a wait times out or no RAM is left after the reserve;
@@ -324,9 +324,9 @@ if [ "$report_mode" = summary ]; then
     def numbers: map(select(type=="number"));
     [inputs | fromjson? | objects
      | select((.secs|type)=="number" and .secs>=0 and (.rc|type)=="number")
-     | . + {epoch:(try (.ts|fromdateiso8601) catch null)}
-     | select(.epoch!=null and ($days==0 or .epoch >= $now-$days*86400))
-     | . + {kind:(if (.kind|type)=="string" then .kind else "other" end),
+     | select($days==0 or (try (.ts|fromdateiso8601) catch 0) >= $now-$days*86400)
+     | {repo,prog,tree,secs,rc,peak_mb,reserve_mb,max_temp_c,throttled_ms,
+        kind:(if (.kind|type)=="string" then .kind else "other" end),
             wait:([.wait_secs,.wait_s,.waited_s]|map(select(type=="number" and .>=0))|first // 0)}] as $rows
     | {version:1,days:$days,
        kinds:($rows|group_by(.kind)|map({kind:.[0].kind,runs:length,
@@ -337,7 +337,7 @@ if [ "$report_mode" = summary ]; then
        heat:{max_temp_c:($rows|map(.max_temp_c)|numbers|max),
              throttled_ms:($rows|map(.throttled_ms)|numbers|if length==0 then null else add end)},
        repeats:($rows|map(select(.rc==0 and (.tree|type)=="string" and (.repo|type)=="string"))
-         | group_by([.repo,.kind,.tree])|map(select(length>1)|{repo:.[0].repo,kind:.[0].kind,tree:.[0].tree,successful_runs:length,repeats:(length-1)}))}
+         | group_by([.repo,.kind,.prog,.tree])|map(select(length>1)|{repo:.[0].repo,kind:.[0].kind,tree:.[0].tree,prog:.[0].prog,successful_runs:length,repeats:(length-1)}))}
   ' < "$history_file") || { echo 'heavy: cannot read run history' >&2; exit 64; }
   if [ "$json_output" = 1 ]; then printf '%s\n' "$report"
   else
@@ -345,7 +345,7 @@ if [ "$report_mode" = summary ]; then
       "kind\truns\twait p50/p95/total (s)\tduration p50 (s)\tpeak p95 (MB)\tover reserve\trc 137",
       (.kinds[]|[.kind,.runs,"\(.wait_s.p50)/\(.wait_s.p95)/\(.wait_s.total)",.duration_s.p50,(.peak_mb.p95 // "unknown"),.over_reserve,.rc137]|@tsv),
       "heat: max \(.heat.max_temp_c // "unknown") C, throttled \(.heat.throttled_ms // "unknown") ms",
-      (.repeats[]|"repeat: \(.repo) \(.kind) \(.tree): \(.repeats) after a successful run")'
+      (.repeats[]|"repeat: \(.repo) \(.kind) \(.tree): \(.repeats) after a successful run (\(.prog // "unknown"))")'
   fi
   exit 0
 fi
@@ -354,7 +354,7 @@ fi
 kind=other
 for word in "$@"; do
   case "${word##*/}" in
-    *integration*|e2e) kind=integration; break ;;
+    integration|integration:*|*:integration|*:integration:*|e2e) kind=integration; break ;;
     test|test:*|pytest|jest|vitest) [ "$kind" != other ] || kind='test' ;;
     lint|lint:*|eslint|ruff) [ "$kind" != other ] || kind=lint ;;
     typecheck|type-check|tsc|check-types) [ "$kind" != other ] || kind=typecheck ;;
@@ -683,28 +683,25 @@ take_mutex() {
   exit 75
 }
 if [ "$report_mode" = status ]; then
-  take_mutex
+  flock -w 5 8 || { echo "heavy: the run ledger is busy ($LEDGER)" >&2; exit 75; }
   sweep
-  now=$(ext date +%s)
   rows=
   for path in "$LEDGER"/*.run; do
     if parse_entry "$path"; then
-      age=null; [ "$e_arrival" = 0 ] || age=$((now > e_arrival ? now-e_arrival : 0))
       orphan=false; [ -z "${orphaned[$path]:-}" ] || orphan=true
-      row=$(ext jq -nc --argjson ticket "$e_ticket" --argjson pid "$e_pid" --arg state "$e_state" \
-        --arg admission "$e_admission" --argjson reserve "$e_reserve" --argjson age "$age" \
-        --arg unit "$e_unit" --argjson orphan "$orphan" --arg reason "$e_reason" --arg info "$e_info" '
-        (try ($info|fromjson|if type=="object" then . else {} end) catch {}) as $info |
-        {ticket:$ticket,pid:$pid,state:$state,repo:($info.repo // null),kind:($info.kind // null),
-         admission:$admission,reserve_mb:$reserve,age_s:$age,unit:(if $unit=="none" then null else $unit+".scope" end),
-         orphan:$orphan,reason:(if $state=="running" then null else $reason end)}')
-    else
-      row='{"ticket":null,"pid":null,"state":"running","repo":null,"kind":null,"admission":"exclusive","reserve_mb":null,"age_s":null,"unit":null,"orphan":false,"reason":"corrupt"}'
-    fi
-    rows+="$row"$'\n'
+      if [[ "$e_state" = waiting && "$e_requested" = 0 ]]; then e_reserve=null; fi
+      rows+="$e_ticket $e_pid $e_state $e_admission $e_reserve $e_arrival $e_unit $orphan $e_reason $e_info"$'\n'
+    else rows+='null null running exclusive null 0 none false corrupt {}'$'\n'; fi
   done
   flock -u 8
-  report=$(printf '%s' "$rows" | ext jq -s '{version:1,running:(map(select(.state=="running"))|sort_by(.ticket)),waiting:(map(select(.state=="waiting"))|sort_by(.ticket))}')
+  exec 8>&- 9>&-
+  report=$(printf '%s' "$rows" | jq -Rn --argjson now "$(date +%s)" '
+    [inputs | split(" ") as $f | ((try ($f[9:]|join(" ")|fromjson|objects) catch {}) // {}) as $info |
+      {ticket:($f[0]|fromjson),pid:($f[1]|fromjson),state:$f[2],repo:$info.repo,kind:$info.kind,
+       admission:$f[3],reserve_mb:($f[4]|fromjson),age_s:(if $f[5]=="0" then null else [0,$now-($f[5]|tonumber)]|max end),
+       unit:(if $f[6]=="none" then null else $f[6]+".scope" end),orphan:($f[7]|fromjson),
+       reason:(if $f[8]=="corrupt" or $f[2]=="waiting" then $f[8] else null end)}]
+    | sort_by(.ticket) | {version:1,running:map(select(.state=="running")),waiting:map(select(.state=="waiting"))}')
   if [ "$json_output" = 1 ]; then printf '%s\n' "$report"
   else
     printf '%s\n' "$report" | ext jq -r '
