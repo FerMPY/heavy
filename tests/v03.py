@@ -1494,7 +1494,7 @@ with open(os.environ['HEAVY_NOTE_FILE'],'w') as f:
         rows = [json.loads(x) for x in self.run_heavy('--feedback', '--json').stdout.splitlines()]
         self.assertEqual([(r['expected'], r['actual'], r['workaround']) for r in rows], [(text, '--args', None), ('a', 'b', 'c')])
         self.assertEqual(rows[0]['settings']['max_runs'], '3')
-        self.assertEqual(rows[0]['version'], '0.3.1')
+        self.assertEqual(rows[0]['version'], '0.3.2')
         self.assertFalse({'state_dir', 'lock', 'runlog', 'slice'} & set(rows[0]['settings']))
         self.assertNotIn(str(self.p), json.dumps(rows))
         self.assertIn('workaround: c', self.run_heavy('--feedback').stdout)
