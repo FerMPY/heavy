@@ -1713,6 +1713,16 @@ printf 'key=db\0'""",
         )
         self.assertFalse((self.p / 'forbidden').exists())
 
+    def test_odd_mutex_wait_budget(self):
+        ledger = self.p / 'lock.runs'
+        ledger.mkdir()
+        with (ledger / 'lock').open('w') as mutex:
+            fcntl.flock(mutex, fcntl.LOCK_EX)
+            p = self.launch('waiter', cmd=['touch', 'forbidden'], HEAVY_WAIT_MAX_S='3')
+            time.sleep(3.65)
+        self.assertEqual(p.wait(timeout=3), 75)
+        self.assertFalse((self.p / 'forbidden').exists())
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

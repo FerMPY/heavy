@@ -707,15 +707,15 @@ take_mutex() {
   check_caller
   # Uncontended bookkeeping consumes no mutex-wait budget.
   flock -n 8 && return 0
-  local before
-  while :; do
+  local before delay limit=$((WAIT_MAX_S > 2 ? WAIT_MAX_S : 2))
+  while (( waited < limit )); do
+    delay=$((limit - waited)); [ "$delay" -le 2 ] || delay=2
     before=$SECONDS
-    if flock -w 2 8; then
+    if flock -w "$delay" 8; then
       waited=$((waited + SECONDS - before)); check_caller; return 0
     fi
-    waited=$((waited + SECONDS - before))
+    waited=$((waited + delay))
     check_caller
-    [ "$waited" -lt "$WAIT_MAX_S" ] || break
   done
   ledger_busy=1
   echo "heavy: the run ledger is busy ($LEDGER)" >&2
