@@ -319,6 +319,12 @@ invoke_child() {
   case "$(type -t -- "$1")" in builtin|function) "$@" ;; *) exec -- "$@" ;; esac
 }
 run_command() (
+  # Publish the uncapped command's identity before dropping the entry lock.
+  # An exec keeps this PID. A builtin runs here for the same lifetime.
+  if [[ -n "$entry" && "$entry_unit" = none ]]; then
+    caller=$BASHPID caller_start=
+    caller_alive && printf '%s %s\n' "$caller" "$caller_start" > "$entry.pid" || exit 75
+  fi
   exec 7>&- 8>&- 9>&-
   if [ "$stderr_closed" = 1 ]; then exec 2>&-; fi
   invoke_child "$@"
@@ -549,6 +555,17 @@ scope_live() {
   done 2>/dev/null < "$(slice_path "${2:-app.slice}")/$1.scope/cgroup.events"
   return 1
 }
+orphan_live() {
+  local caller caller_start
+  if [ "$e_unit" = none ]; then
+    read -r caller caller_start 2>/dev/null < "$1.pid" &&
+      [[ "$caller" =~ ^[123456789][0123456789]*$ && "$caller_start" =~ ^[0123456789]+$ ]] && caller_alive || return 1
+    orphaned[$1]="pid $caller"
+  else
+    scope_live "$e_unit" "$e_slice" || return 1
+    orphaned[$1]=$e_unit.scope
+  fi
+}
 # Insert into the caller's ticket-ordered arrays. Paths may contain newlines.
 insert_ticket() {
   local i=${#ordered[@]}
@@ -577,9 +594,9 @@ sweep() {
     if [[ "$live" = 1 && -z "${1:-}" ]]; then continue; fi
     valid=1; parse_entry "$path" "${1:-}" || valid=0
     if (( !live )); then
-      if (( valid )) && [[ "$e_state" = running && "$e_unit" != none ]] && scope_live "$e_unit" "$e_slice"; then
-        orphaned[$path]=$e_unit
-      else ext rm -f -- "$path"; continue; fi
+      if (( !valid )) || [[ "$e_state" != running ]] || ! orphan_live "$path"; then
+        ext rm -f -- "$path" "$path.pid"; continue
+      fi
     fi
     if [[ "${1:-}" = poll ]]; then
       if (( !valid )); then n=$((n + 1)); exclusive=1
@@ -631,7 +648,7 @@ finish_entry() {
   [ "$ledger_busy" = 0 ] || mutex_wait=(-n)
   flock "${mutex_wait[@]}" 8 && locked=1
   # Only this owner may unlink its entry, even on a finish timeout.
-  ext rm -f -- "$entry" || true
+  ext rm -f -- "$entry" "$entry.pid" || true
   entry=
   if (( locked )); then
     [ "$running" = 0 ] || rewrite_holder
@@ -740,7 +757,7 @@ if [[ "${HEAVY_RUN:-}" = "$LEDGER/"*.run && "${HEAVY_RUN#"$LEDGER/"}" != */* ]];
   if { exec 7<"$HEAVY_RUN"; } 2>/dev/null; then
     nested=0
     if parse_entry "$HEAVY_RUN" && [ "$e_state" = running ]; then
-      if ! flock -n 7 || { [ "$e_unit" != none ] && scope_live "$e_unit" "$e_slice"; }; then nested=1; fi
+      if ! flock -n 7 || orphan_live "$HEAVY_RUN"; then nested=1; fi
     fi
     exec 7>&-
     if [ "$nested" = 1 ]; then
@@ -914,9 +931,9 @@ count_peer() {
   n=$((n + 1)); [ "$e_mode" != exclusive ] || exclusive=1
   local holder="pid $e_pid"
   if [ -n "${orphaned[$path]:-}" ]; then
-    holder=$e_unit.scope
-    orphan_units+="${orphan_units:+, }$e_unit.scope"
-    [ "$e_mode" != exclusive ] || orphan_exclusive+="${orphan_exclusive:+, }$e_unit.scope"
+    holder=${orphaned[$path]}
+    orphan_units+="${orphan_units:+, }$holder"
+    [ "$e_mode" != exclusive ] || orphan_exclusive+="${orphan_exclusive:+, }$holder"
   fi
   for key in ${e_keys[@]+"${e_keys[@]}"}; do running_keys[$key]=$holder; done
   if [ "$e_limit" != 0 ] && { [ "$count_limit" = 0 ] || [ "$e_limit" -lt "$count_limit" ]; }; then count_limit=$e_limit; fi

@@ -1642,6 +1642,25 @@ printf 'key=db\0'""",
         self.assertNotIn('cannot stop', (self.p / 'clean.err').read_text())
         self.assertFalse((self.p / 'systemctl.calls').exists())
 
+    def test_uncapped_command_survives_wrapper_timeout(self):
+        opts = self.policy(['key=db']) | {'HEAVY_SKIP_SYSTEMD': '1'}
+        p = self.start('owner', **opts)
+        entry = self.entry(p)
+        initial = entry.read_bytes()
+        p.kill()
+        p.wait()
+        r = self.run_heavy('true', HEAVY_WAIT_MAX_S='0', **opts)
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertEqual(entry.read_bytes(), initial)
+        status = json.loads(self.run_heavy('--status', '--json').stdout)
+        self.assertTrue(status['running'][0]['orphan'])
+        self.assertIsNone(status['running'][0]['unit'])
+        self.assertNotIn('none.scope', r.stderr)
+        (self.p / 'owner.release').touch()
+        self.await_(lambda: not json.loads(self.run_heavy('--status', '--json').stdout)['running'])
+        self.assertEqual(self.run_heavy('true', HEAVY_WAIT_MAX_S='0', **opts).returncode, 0)
+        self.assertEqual(list(entry.parent.glob('*.pid')), [])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
