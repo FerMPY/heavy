@@ -619,15 +619,19 @@ finish_entry() {
 }
 cleanup() {
   set +e
-  [ "$mutex_open" = 0 ] || finish_entry
+  if (( mutex_open && !in_command )); then finish_entry; fi
   [ -z "$sampler" ] || kill "$sampler" 2>/dev/null
   [ -z "$peak_file" ] || ext rm -f -- "$peak_file" "$peak_file.tmp" "$peak_file.metrics" "$peak_file.metrics.tmp" "$peak_file.note"
   if [ -n "$policy_pid" ]; then kill "$policy_pid" 2>/dev/null; wait "$policy_pid"; fi
   return 0
 }
 trap cleanup EXIT
-trap 'rc=143; exit 143' TERM
-trap 'rc=130; exit 130' INT
+# Bash defers trapped signals until the foreground command exits. On any
+# other fatal signal leave the claim for the orphan sweep.
+in_command=0 rc=0
+for sig in HUP INT QUIT PIPE USR1 USR2 TERM; do
+  trap "in_command=0; exit \$((128 + \$(kill -l $sig)))" "$sig"
+done
 { exec 9>"$LOCK"; } || { echo "heavy: cannot open lock $LOCK (${origins[lock]})" >&2; exit 64; }
 ext mkdir -p -- "$LEDGER" && { exec 8>"$LEDGER/lock"; } || {
   echo "heavy: cannot create or open run ledger $LEDGER (${origins[lock]})" >&2; exit 64;
@@ -1022,7 +1026,7 @@ fi
 export HEAVY_NOTE_FILE=$peak_file.note
 start=$(ext date +%s)
 export HEAVY_RUN=$entry
-command_started=1
+command_started=1 in_command=1
 set +e
 if [ "$cap" = none ]; then
   run_command "$@"
@@ -1033,6 +1037,8 @@ else
 fi
 rc=$?
 end=$(ext date +%s)
+in_command=0
+trap '' PIPE
 # Post-command failures cannot change the completed command's status.
 kill "$sampler" 2>/dev/null; wait "$sampler" 2>/dev/null; sampler=
 sample_metrics
@@ -1044,7 +1050,7 @@ if [ "$cap" != none ]; then
 fi
 if [ "$rc" = 137 ] && [ "$cap" != none ]; then
   if [ "$peak_json" = null ]; then peak_text='peak unknown'; else peak_text="peak $peak_json MB"; fi
-  echo "heavy: killed at the $cap_mb MB cap ($peak_text)" >&2
+  echo "heavy: exit 137, $cap_mb MB cap ($peak_text); possible causes: per-run cap, slice limit or another kill" >&2
 fi
 minimum=$avail_start temperature=null throttled=null
 read -r minimum temperature throttled 2>/dev/null < "$peak_file.metrics" || true
