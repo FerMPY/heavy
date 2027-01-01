@@ -748,7 +748,7 @@ while True: time.sleep(.1)
         (throttle / 'core_throttle_total_time_ms').write_text('125\n')
         self.await_(
             lambda: any(
-                x.read_text().startswith('120 55500 25') for x in (self.p / 'state').glob('*.metrics')
+                x.read_text().startswith('120 55500 25') for x in (self.p / 'state').rglob('*.metrics')
             ),
             timeout=13,
         )
@@ -1317,9 +1317,10 @@ exec "{shutil.which('jq')}" "$@"''',
         )
         note = Path((self.p / 'note.path').read_text().strip())
         mode = note.stat().st_mode & 0o777
+        self.await_(lambda: any((self.p / "state").rglob("*.metrics")))
         p.kill()
         time.sleep(1.4)
-        metrics = list((self.p / 'state').glob('*.metrics'))
+        metrics = list((self.p / 'state').rglob('*.metrics'))
         stamps = [f.stat().st_mtime_ns for f in metrics]
         time.sleep(1.2)
         with self.subTest(check='sampler'):

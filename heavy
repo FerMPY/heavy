@@ -461,7 +461,7 @@ uid=$(ext id -u)
 user_cg=$CGROOT/user.slice/user-$uid.slice/user@$uid.service
 app_cg=$user_cg/app.slice
 unit="heavy-$$-$(ext date +%s)"
-entry='' sampler='' peak_file='' running=0 command_started=0 mutex_open=0 holder_warned=0
+entry='' sampler='' peak_file='' tree_pid='' running=0 command_started=0 mutex_open=0 holder_warned=0
 waited=0 ledger_busy=0
 entry_slice=app.slice
 pass_since=0 wait_reason=none passed=false
@@ -624,7 +624,8 @@ cleanup() {
   set +e
   if (( mutex_open && !in_command )); then finish_entry; fi
   [ -z "$sampler" ] || kill "$sampler" 2>/dev/null
-  [ -z "$peak_file" ] || ext rm -f -- "$peak_file" "$peak_file.tmp" "$peak_file.metrics" "$peak_file.metrics.tmp" "$peak_file.note"
+  if [ -n "$tree_pid" ]; then kill "$tree_pid" 2>/dev/null; wait "$tree_pid"; fi
+  [ -z "$peak_file" ] || remove_samples "${peak_file%/*}"
   if [ -n "$policy_pid" ]; then kill "$policy_pid" 2>/dev/null; wait "$policy_pid"; fi
   return 0
 }
@@ -1015,46 +1016,69 @@ fi
 [ -z "$mode_message" ] || echo "heavy: $mode_message" >&2
 cap=$cap_mb
 [ "$entry_unit" != none ] || cap=none
-peak_file=$(ext mktemp "$state/heavy-peak.XXXXXX") || { echo "heavy: cannot create peak sample in $state (${origins[state_dir]})" >&2; exit 64; }
-# Each run owns its samples and note. Failed reads leave the last good sample.
-declare -A throttle_base=()
-for file in "${HEAVY_SYSFS_ROOT:-/sys}"/devices/system/cpu/cpu*/thermal_throttle/{core,package}_throttle_total_time_ms; do
-  raw=
-  IFS= read -r raw 2>/dev/null < "$file" || continue
-  [[ "$raw" =~ ^[0123456789]{1,15}$ ]] || continue
-  throttle_base[$file]=$raw
+remove_samples() {
+  ext rm -f -- "$1"/sample{,.tmp,.metrics,.metrics.tmp,.note,.tree} 2>/dev/null
+  ext rmdir -- "$1" 2>/dev/null
+}
+for dir in "$state"/heavy-peak.*; do
+  [[ -d "$dir" && ! -L "$dir" && "${dir##*/}" =~ ^heavy-peak\.([1-9][0-9]*)\.[a-zA-Z0-9]{6}$ ]] || continue
+  kill -0 "${BASH_REMATCH[1]}" 2>/dev/null || remove_samples "$dir" || :
 done
+export HEAVY_NOTE_FILE=/dev/null
+if dir=$(ext mktemp -d "$state/heavy-peak.$$.XXXXXX" 2>/dev/null); then
+  peak_file=$dir/sample
+  if (umask 077; : > "$peak_file.note") 2>/dev/null; then export HEAVY_NOTE_FILE=$peak_file.note; fi
+fi
+declare -A throttle_base=()
+if [ "${values[log_heat]}" = 1 ] && [ -n "$peak_file" ]; then
+  for file in "${HEAVY_SYSFS_ROOT:-/sys}"/devices/system/cpu/cpu*/thermal_throttle/{core,package}_throttle_total_time_ms; do
+    raw=
+    IFS= read -r raw 2>/dev/null < "$file" || continue
+    [[ "$raw" =~ ^[0123456789]{1,15}$ ]] || continue
+    throttle_base[$file]=$raw
+  done
+fi
 sample_metrics() {
+  [ -n "$peak_file" ] || return 0
   local minimum=$avail_start temperature=null throttled=null available raw file delta
   if [ -r "$peak_file.metrics" ]; then read -r minimum temperature throttled < "$peak_file.metrics" || true; fi
   available=$(ext avail_mb) || available=$minimum
   [ "$available" -ge "$minimum" ] || minimum=$available
-  for file in "${HEAVY_SYSFS_ROOT:-/sys}"/class/thermal/thermal_zone*/temp "${HEAVY_SYSFS_ROOT:-/sys}"/class/hwmon/hwmon*/temp*_input; do
-    raw=
-    IFS= read -r raw 2>/dev/null < "$file" || continue
-    [[ "$raw" =~ ^-?[0123456789]{1,9}$ ]] || continue
-    if [ "$temperature" = null ] || [ "$raw" -gt "$temperature" ]; then temperature=$raw; fi
-  done
-  for file in "${!throttle_base[@]}"; do
-    raw=
-    IFS= read -r raw 2>/dev/null < "$file" || continue
-    [[ "$raw" =~ ^[0123456789]{1,15}$ ]] || continue
-    delta=$((10#$raw - 10#${throttle_base[$file]}))
-    [ "$delta" -ge 0 ] || delta=0
-    if [ "$throttled" = null ] || [ "$delta" -gt "$throttled" ]; then throttled=$delta; fi
-  done
+  if (( values[log_heat] && $1 % 10 == 0 )); then
+    for file in "${HEAVY_SYSFS_ROOT:-/sys}"/class/thermal/thermal_zone*/temp "${HEAVY_SYSFS_ROOT:-/sys}"/class/hwmon/hwmon*/temp*_input; do
+      raw=
+      IFS= read -r raw 2>/dev/null < "$file" || continue
+      [[ "$raw" =~ ^-?[0123456789]{1,9}$ ]] || continue
+      if [ "$temperature" = null ] || [ "$raw" -gt "$temperature" ]; then temperature=$raw; fi
+    done
+    for file in "${!throttle_base[@]}"; do
+      raw=
+      IFS= read -r raw 2>/dev/null < "$file" || continue
+      [[ "$raw" =~ ^[0123456789]{1,15}$ ]] || continue
+      delta=$((10#$raw - 10#${throttle_base[$file]}))
+      [ "$delta" -ge 0 ] || delta=0
+      if [ "$throttled" = null ] || [ "$delta" -gt "$throttled" ]; then throttled=$delta; fi
+    done
+  fi
   printf '%s %s %s\n' "$minimum" "$temperature" "$throttled" > "$peak_file.metrics.tmp" && ext mv -f "$peak_file.metrics.tmp" "$peak_file.metrics"
   if [ "$cap" != none ]; then ext cat "$cg/memory.peak" 2>/dev/null > "$peak_file.tmp" && ext mv -f "$peak_file.tmp" "$peak_file"; fi
   return 0
 }
-sample_metrics
-# $$ stays the wrapper PID in a Bash subshell. Stop even after SIGKILL.
-( while sleep 1 && kill -0 "$$" 2>/dev/null; do sample_metrics; done ) 7>&- 8>&- 9>&- >/dev/null 2>&1 &
-sampler=$!
+if [ -n "$peak_file" ]; then
+  if [ "${values[log_heat]}" = 1 ]; then sample_metrics 0 2>/dev/null || :; fi
+  # $$ remains the owner's pid, even in the sampler subshell.
+  (
+    caller=$$ caller_start=
+    for ((tick=1; ; tick++)); do
+      sleep 1 && caller_alive || break
+      sample_metrics "$tick"
+    done
+  ) 7>&- 8>&- 9>&- >/dev/null 2>&1 &
+  sampler=$!
+fi
 tree_json=null
-if [ -n "$common" ]; then
-  tree=$( {
-    exec 7>&- 8>&- 9>&-
+tree_hash() {
+  {
     # Include the entire worktree even when invoked from a subdirectory.
     root=$(git rev-parse --show-toplevel && printf '.') || exit 1
     cd -- "${root%$'\n.'}" || exit 1
@@ -1071,9 +1095,16 @@ if [ -n "$common" ]; then
       done
       [ "${#files[@]}" = 0 ] || stat --printf='%n\0%s %y\0' -- "${files[@]}"
     }
-  } 2>/dev/null | ext git hash-object --stdin) && tree_json=\"${tree:0:12}\"
+  } | git hash-object --stdin
+}
+if [[ "${values[log_tree]}" = 1 && -n "$common" && -n "$peak_file" ]]; then
+  (
+    export GIT_OPTIONAL_LOCKS=0
+    export -f tree_hash
+    exec timeout -k 1 5 bash -o pipefail -c tree_hash
+  ) 7>&- 8>&- 9>&- 2>/dev/null > "$peak_file.tree" &
+  tree_pid=$!
 fi
-export HEAVY_NOTE_FILE=$peak_file.note
 start=$(ext date +%s)
 export HEAVY_RUN=$entry
 command_started=1 in_command=1
@@ -1090,11 +1121,17 @@ end=$(ext date +%s)
 in_command=0
 trap '' PIPE
 # Post-command failures cannot change the completed command's status.
-kill "$sampler" 2>/dev/null; wait "$sampler" 2>/dev/null; sampler=
-sample_metrics
+if [ -n "$sampler" ]; then
+  kill "$sampler" 2>/dev/null; wait "$sampler" 2>/dev/null; sampler=
+  sample_metrics 0 2>/dev/null
+fi
 finish_entry
+if [ -n "$tree_pid" ]; then
+  if wait "$tree_pid" && read -r tree < "$peak_file.tree" && [[ "$tree" =~ ^[a-f0-9]{40,64}$ ]]; then tree_json=\"${tree:0:12}\"; fi
+  tree_pid=
+fi
 peak_json=null
-if [ "$cap" != none ]; then
+if [[ "$cap" != none && -n "$peak_file" ]]; then
   peak_bytes=$(ext cat "$peak_file" 2>/dev/null)
   if [[ "$peak_bytes" =~ ^[0123456789]+$ ]] && [ "${#peak_bytes}" -le 18 ]; then peak_json=$((10#$peak_bytes / 1024 / 1024)); fi
 fi
@@ -1103,11 +1140,12 @@ if [ "$rc" = 137 ] && [ "$cap" != none ]; then
   echo "heavy: exit 137, $cap_mb MB cap ($peak_text); possible causes: per-run cap, slice limit or another kill" >&2
 fi
 minimum=$avail_start temperature=null throttled=null
-read -r minimum temperature throttled 2>/dev/null < "$peak_file.metrics" || true
+[ -n "$peak_file" ] && read -r minimum temperature throttled 2>/dev/null < "$peak_file.metrics" || true
 # A command may leave a pipe or a broken link. Never wait for a note writer.
 note_file=/dev/null
 if [ -f "$HEAVY_NOTE_FILE" ] && [ ! -L "$HEAVY_NOTE_FILE" ] && [ -r "$HEAVY_NOTE_FILE" ]; then
-  note_file=$HEAVY_NOTE_FILE
+  if [ "$(ext stat -c %s -- "$HEAVY_NOTE_FILE" 2>/dev/null)" -le 16384 ] 2>/dev/null; then note_file=$HEAVY_NOTE_FILE
+  else echo 'heavy: warning: ignoring unreadable note or note larger than 16 KB' >&2; fi
 fi
 cmd_args=()
 [ "${values[log_commands]}" = 0 ] || cmd_args=(--arg cmd "$*")
