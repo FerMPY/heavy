@@ -206,7 +206,7 @@ check 'numeric logging exact command' jq -se --arg cmd "bash -c $secret" 'last.c
 check 'double dash command' expect_rc 0 "$heavy" -- "$TEST_SANDBOX/bin/true"
 check 'double dash prog basename' jq -se 'last.prog == "true"' "$XDG_STATE_HOME/heavy/heavy-runs.jsonl"
 check 'double dash requires command' expect_rc 64 "$heavy" --
-check 'version exact' bash -c 'test "$("$1" --version)" = "heavy 0.3.0"' _ "$heavy"
+check 'version exact' bash -c 'test "$("$1" --version)" = "heavy 0.3.1"' _ "$heavy"
 check 'help exits zero' expect_rc 0 "$heavy" --help
 for setting in CONFIG STATE_DIR LOCK RUNLOG MEM_MAX MIN_AVAIL_MB RESERVE_MB WAIT_MAX_S LOG_COMMANDS SKIP_SYSTEMD MAX_RUNS CGROUP_ROOT; do
   check "help lists HEAVY_$setting" grep -Fq "HEAVY_$setting" "$TEST_TMP/out"
@@ -338,7 +338,7 @@ readme_commands() {
     test -L "$HOME/.local/bin/heavy"
     test "$(realpath "$HOME/.local/bin/heavy")" = "$PWD/heavy"
     export PATH="$HOME/.local/bin:$PATH"
-    test "$(heavy --version)" = "heavy 0.3.0"
+    test "$(heavy --version)" = "heavy 0.3.1"
     mkdir -p "$HOME/.local/bin"
     ln -sf "$PWD/heavy" "$HOME/.local/bin/heavy"
     heavy npm test
